@@ -44,3 +44,50 @@
 - **Red-Team A/B/C executed** with real evidence (23 scenario-results recorded in RED_TEAM_REPORT.md)
 - **Mutation testing** — cosmic-ray 8.9.0 (local distributor): atomic_write.py 19/19 (15 killed / 4 survived — survivors: default-arg unused paths + unlink-failure branch); extract_catalog.py partial (232/1150 before session cap; 89 killed / 143 survived) — documented, NOT complete
 - **Deliverables committed** — FINAL_REPORT.md, TEST_TRACEABILITY.md, RED_TEAM_REPORT.md, CI_SECURITY_MATRIX.md
+
+## Mission 015 — Stable Identity & Migration Safety (completed & committed 8d5b253b)
+- **Audit tool** — `research/scripts/audit_identity_migration.py` (read-only; outputs JSON; nonzero exit on errors)
+- **Reconciled arithmetic:** committed 2813 = 449 unchanged + 2360 remapped + 4 deleted (Cito UFC API / OpenFoot API / The Color API / isitdownstatus); fresh 2812 = 2809 same-name-url + 3 new (Cito UFC / OpenFoot / The Color); 3 human-classified rename pairs; 1 genuine deletion
+- **Duplicate-name groups:** 27; duplicate-URL groups: 8; line-match fraction: 444/2813 = 15.8%; fresh parse 0 errors / 1 warning
+- **Committed artifacts NOT regenerated** — freshness STALE by design (exit 3), owner decision required
+- **Committed:** 8d5b253b
+
+## Mission 016 — External Consumer Discovery (completed & committed 1b215bc3)
+- **Bounded evidence** — GitHub REST API only; no probing/scraping; no private access
+- **Findings:** repo `MrSalimzadeh/public-apis`; 0 forks; 0 stars visible; 0 open issues; 0 PRs; code search 0; repo search 0; owner fork-parent relationship (forked from public-apis/public-apis); upstream context 57,785 forks (not evidence of THIS fork's consumers)
+- **Risk posture:** 0 visible external consumers — NOT claimed as "zero consumers"; UNKNOWN retained; owner decision required
+- **Committed:** 1b215bc3
+
+## Mission 017 — Catalog Quality / Classification (completed & committed 9a0d98a8)
+- **Fresh parse:** 0 errors / 1 warning; 51 categories; APILayer 11; standard 2801; MCP 106
+- **Classification** — verified: 5-cell API / 3-cell APILayer / 5-cell MCP markers; duplicate-name/URL groups kept distinct; no fuzzy matching; no fabricated metadata
+- **Missing-data census:** empty cells → null; backtick-only → null; missing marker → exit 2 fail-fast; extra columns → truncated + warning
+- **Committed:** 9a0d98a8
+
+## Mission 018 — Production-grade CI/CD & Release Engineering (completed & committed 00f36ff7)
+- **Pipeline verified:** bundle --check PASS; validator 53/53; schema 7/7; audit PASS=52 WARN=3 FAIL=0; full suite 411/411 (1 skip)
+- **CI evidence:** 4 SHA-pinned workflows; contents: read; py3.12; tests/3.12
+- **NO release created** — requires explicit owner authorization
+- **Rollback:** revert commit strategy — no history reset, no force-push
+- **Atomic publication** — atomic_write + in-memory serialization + single os.replace
+- **Committed:** 00f36ff7
+
+## Mission 019 — Documentation, Provenance & Engineering Governance (completed & committed 2fd8b7c4)
+- **Hierarchy documented:** live source > commit > tests > CI > artifacts > reports > historical
+- **Evidence-taxonomy enforced** — no status claimed without evidence
+- **Provenance policy** — source_id == catalog_id (schema-enforced); generated_at tracked; source.ref checksum-excluded
+- **Open governance items** — owner decisions required (regeneration, 0-consumer posture, BQP integration scope)
+- **Committed:** 2fd8b7c4
+
+## Mission 020 — Comprehensive Adversarial Testing & Final Security Review (completed & committed f6fa509a)
+- **68 scenario rows** (executed with live evidence; no external scanning)
+- **Live probes (this session):** atomic-write crash intact; missing MCP section rc 2 no artifacts; mutation rc 1 reject; invalid JSON rc 1; unknown top-level field rc 1; missing catalog_id rc 1; garbage-byte README rc 1 (traceback — unhandled)
+- **Incident disclosure:** accidental inventory overwrite via default path — restored via git checkout; hashes verified identical (9/9); working tree clean
+- **Findings:** extract_catalog.py default-path overwrite hazard; garbage-byte input fails ungracefully — both documented for owner decisions
+- **Committed:** f6fa509a
+
+## Mission 021 — Public APIs Final Future BQP Integration Handoff (completed & committed 935b0c16)
+- **Producer-side discovery-only handoff** — NO BQP-side work, no live transport, no credentials, no config
+- **Deliverables:** INTEGRATION_CONTRACT.md / CONSUMER_GUIDE.md / SECURITY_BOUNDARY.md / COMPATIBILITY_MATRIX.md / FINAL_REPORT.md
+- **Six invariants** — versioned contract; API/MCP separation; checksum; provenance; no live execution; honest freshness
+- **Committed:** 935b0c16
