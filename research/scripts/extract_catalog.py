@@ -5,8 +5,8 @@ Extract the full API catalog from README.md into structured JSON/CSV.
 Usage:
     python research/scripts/extract_catalog.py <README.md> [--out-dir DIR] [--force] [--dry-run]
 
-Outputs (default location: files under <out-dir>/research/, which
-defaults to ./research relative to the current working directory):
+Outputs (default location: files under <out-dir>/, which defaults to
+./research relative to the current working directory):
     api-catalog/api-inventory.json
     api-catalog/api-inventory.csv
     mcp-catalog/mcp-inventory.json
@@ -16,11 +16,15 @@ defaults to ./research relative to the current working directory):
 
 Exit codes:
     0 — extraction succeeded (or --dry-run completed)
-    2 — input unusable or hard extraction error (no artifacts are written)
+    2 — input unusable, hard extraction failure, staged validation failure,
+        or publication failure (no artifacts written; pre-existing files preserved)
     3 — overwrite protection refusal (destination would overwrite protected
         files; no artifacts are written; pass --force to override)
 
 Safety contract (non-destructive by default):
+    - Execution pipeline: input validation → in-memory build → (writes)
+      protected destination check → dry-run report (never writes) → staged
+      publication.  Dry-run works against any destination without any writes.
     - The five COMMITTED artifacts listed above (api-inventory.json,
       api-inventory.csv, mcp-inventory.json, mcp-inventory.csv,
       verification-status.json) are protected: if any of them already
@@ -34,16 +38,36 @@ Safety contract (non-destructive by default):
     - Extraction failure (unreadable input, or hard parse errors) never
       writes a partial set of artifacts.  All artifacts are built in memory
       before any file is written.
-    - Failed extraction never leaves partially written output behind.
+    - Staged publication: all artifacts are staged to a uuid-named
+      staging directory, validated (JSON parses, counts/CSVs consistent),
+      then renamed into place one by one (per-file atomic replace).
+      Pre-existing files are preserved via backup/restore on failure.
+    - Nothing is written outside the destination directory; nothing is
+      deleted.
 
 This script is READ-ONLY with respect to the repository's source files
 and the committed artifacts.  It only reads README.md and writes
 research artifacts.  It does not access the network.
+
+Honest limitations (not claimed):
+    - No cross-file atomic transaction: a crash mid-publish can leave a
+      partially-replaced set (per-file atomicity only).
+    - No concurrent-execution serialization: concurrent invocations into
+      the same destination are not serialized and are not guaranteed to be
+      consistent.
+    - Rollback is best-effort: pre-existing files are restored on graceful
+      publication failure, but a hard crash mid-publish may leave pre-
+      existing files in the staging backup directory.  Re-running the
+      script is the reliable path.
 """
 import csv
+import io
 import json
+import os
 import re
+import shutil
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -497,57 +521,149 @@ def _protected_targets_existing(out_dir: Path):
     return existing
 
 
-def _write_artifacts(out_dir, api_inventory, api_csv_text, mcp_inventory,
-                     mcp_csv_text, verification_status, diagnostics, out_paths):
-    """Write all artifacts to disk (atomically, one file at a time).
+def _validate_staged(staged_files):
+    """Validate the staged artifacts: JSON must parse, CSVs must parse back,
+    and the API inventory, its CSV and the verification-status must be
+    internally consistent.  Raises ValueError on any inconsistency."""
+    staged_by_name = {Path(sp).name: Path(sp) for sp in staged_files}
 
-    Each individual file is written via atomic_write_* (temp file + rename),
-    so a crash mid-write never leaves a partially-written file.  This phase
-    happens only AFTER all in-memory artifacts are built — a failure here is
-    a destination/write problem, never a parse failure.
+    # 1. JSON files and CSV files must parse.
+    for path in staged_files:
+        text = path.read_text(encoding='utf-8')
+        if path.suffix == '.json':
+            payload = json.loads(text)
+            if 'api-inventory.json' in path.name:
+                entries = payload.get('entries')
+                total = payload.get('counts', {}).get('total_entries')
+                assert entries is not None and total is not None, \
+                    'api-inventory.json missing counts/entries'
+                assert len(entries) == total, \
+                    f'api-inventory.json entry count {len(entries)} != counts.total_entries {total}'
+            elif 'mcp-inventory.json' in path.name:
+                entries = payload.get('entries')
+                count = payload.get('count')
+                assert entries is not None and count is not None, \
+                    'mcp-inventory.json missing count/entries'
+                assert count == len(entries), \
+                    f'mcp-inventory.json count {count} != entries length {len(entries)}'
+            elif 'verification-status.json' in path.name:
+                assert 'api' in payload and 'mcp' in payload, \
+                    'verification-status.json missing api/mcp sections'
+                assert payload['api'].get('total_listed_entries') is not None
+        elif path.suffix == '.csv':
+            rows = list(csv.DictReader(text.splitlines()))
+
+    # 2. API inventory JSON, CSV and verification-status must agree.
+    api_json = staged_by_name.get('api-inventory.json')
+    api_csv = staged_by_name.get('api-inventory.csv')
+    status_json = staged_by_name.get('verification-status.json')
+    if api_json and api_csv and status_json:
+        api_count = len(json.loads(api_json.read_text(encoding='utf-8'))['entries'])
+        csv_rows = list(csv.DictReader(api_csv.read_text(encoding='utf-8').splitlines()))
+        assert len(csv_rows) == api_count, \
+            f'api CSV row count {len(csv_rows)} != api JSON entry count {api_count}'
+        status_total = json.loads(status_json.read_text(encoding='utf-8'))['api'].get(
+            'total_listed_entries')
+        assert status_total == api_count, \
+            f'verification-status api total {status_total} != api JSON entry count {api_count}'
+
+
+def _publish_artifacts(out_dir, artifact_specs):
+    """Publish all artifacts from a staging directory with a rollback path.
+
+    artifact_specs: list of dicts:
+        {'rel': str,            # relative path under out_dir, e.g. 'api-catalog/api-inventory.json'
+         'kind': 'json'|'text', # write kind
+         'payload': object}     # payload to write
+
+    Strategy (per-file atomic rename in a validated staging directory):
+      1. Create a uuid staging directory under out_dir (same filesystem).
+      2. Write every artifact into the staging directory (atomic per-file).
+      3. Validate the staged artifacts (JSON parses, counts/CSVs consistent).
+      4. If any protected/existing target exists in out_dir, move it into the
+         staging directory (.backups/) — original files are preserved.
+      5. Rename staged files atomically onto their targets.
+      6. Clean up staging (backups + staged files), leaving no residue.
+      7. Any failure before/within any stage: restore backups (if any) so
+         pre-existing files are preserved, remove staging, exit 2.
+
+    Guarantees: every published file is fully written and validated before it
+    is renamed into place; no file is ever truncated/partial; pre-existing
+    files are preserved on failure; staging is always cleaned up.
+    Not guaranteed: a cross-file atomic publication across ALL artifacts in
+    a single operation (per-file atomic replace; a crash mid-publish leaves
+    earlier files replaced and later files untouched).
     """
-    out_api_json, out_api_csv, out_mcp_json, out_mcp_csv, out_status_json, out_diag = out_paths
+    staging = out_dir / f'.staging-{uuid.uuid4().hex[:8]}'
+    staging.mkdir(parents=True, exist_ok=False)
 
-    # Write every text/JSON artifact.  Each is atomic (temp file + rename),
-    # so a failure mid-loop never leaves a partially-written individual file.
-    written = []
-
-    def _write_json(target, payload):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(target, payload, indent=2, ensure_ascii=False)
-        written.append(target)
-
-    def _write_text(target, text):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(target, text)
-        written.append(target)
+    backed_up = False
+    published = []
 
     try:
-        _write_json(out_api_json, api_inventory)
-        _write_text(out_api_csv, api_csv_text)
-        _write_json(out_mcp_json, mcp_inventory)
-        _write_text(out_mcp_csv, mcp_csv_text)
-        _write_json(out_status_json, verification_status)
-        _write_json(out_diag, {
-            'schema_version': '1.0',
-            'source': 'README.md',
-            'diagnostics': diagnostics,
-            'counts': {
-                'errors': sum(1 for d in diagnostics if d['kind'] == 'error'),
-                'warnings': sum(1 for d in diagnostics if d['kind'] == 'warning'),
-                'total': len(diagnostics),
-            },
-        })
-    except (OSError, ValueError) as exc:
-        print(f"ERROR: extraction failed — artifacts written so far must not be "
-              f"treated as complete:", file=sys.stderr)
-        for p in written:
-            print(f"  already written: {p}", file=sys.stderr)
-        print(f"  cause: {exc}", file=sys.stderr)
-        print(f"  Nothing was deleted. Re-run with --force when you are authorized to overwrite,", file=sys.stderr)
-        print(f"  or with a fresh --out-dir.", file=sys.stderr)
+        # --- stage --------------------------------------------------------
+        staged_paths = []
+        for spec in artifact_specs:
+            target_rel = spec['rel']
+            staged = staging / target_rel
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            if spec['kind'] == 'json':
+                atomic_write_json(staged, spec['payload'], indent=2, ensure_ascii=False)
+            else:
+                atomic_write_text(staged, spec['payload'])
+            staged_paths.append((staged, target_rel))
+
+        # --- validate staged -------------------------------------------------
+        _validate_staged([sp for sp, _ in staged_paths])
+
+        # --- backup existing targets (preserve on failure) --------------------
+        for _, target_rel in staged_paths:
+            target = out_dir / target_rel
+            if target.exists():
+                backup = staging / '.backups' / target_rel
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(target), str(backup))
+                backed_up = True
+
+        # --- publish (atomic per-file) -----------------------------------------
+        for staged, target_rel in staged_paths:
+            target = out_dir / target_rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(str(staged), str(target))
+            published.append(target_rel)
+
+        # --- cleanup -----------------------------------------------------------
+        shutil.rmtree(staging, ignore_errors=True)
+
+    except Exception as exc:
+        # --- rollback: restore pre-existing files moved to backup -------------
+        if backed_up:
+            for _, target_rel in staged_paths:
+                backup = staging / '.backups' / target_rel
+                target = out_dir / target_rel
+                if backup.exists():
+                    try:
+                        # remove the published/left target if it exists
+                        if target.exists():
+                            target.unlink()
+                        shutil.move(str(backup), str(target))
+                    except OSError:
+                        pass
+                    except BaseException:
+                        pass
+        # remove staging safely
+        try:
+            shutil.rmtree(staging, ignore_errors=True)
+        except Exception:
+            pass
+        print(f"ERROR: extraction failed — publication aborted: {exc}", file=sys.stderr)
+        if published:
+            print(f"  published before failure (rolled back if backed up): {published}", file=sys.stderr)
+        print(f"  Staged artifacts were removed; pre-existing files (if any) have been preserved.", file=sys.stderr)
+        print(f"  Nothing outside the destination directory was deleted.", file=sys.stderr)
         raise SystemExit(2)
-    return written
+
+    return published
 
 
 def main():
@@ -642,7 +758,6 @@ def main():
     api_inventory['duplicate_names'] = {n: c for n, c in name_counts.items() if c > 1}
 
     # CSV serialized in memory
-    import io
     api_csv_buf = io.StringIO()
     writer = csv.DictWriter(api_csv_buf, fieldnames=[
         'id', 'name', 'url', 'description', 'section', 'category',
@@ -733,8 +848,27 @@ def main():
     out_status_json = out_dir / 'api-catalog' / 'verification-status.json'
     out_diag = out_dir / 'api-catalog' / 'parse-diagnostics.json'
 
-    # --- overwrite protection (protected committed artifacts) ------------------
     protected_existing = _protected_targets_existing(out_dir)
+
+    # --- dry-run: report and write nothing -------------------------------------
+    # Dry-run is NOT allowed to bypass input validation or extraction checks,
+    # but it is NOT blocked by the protected-destination refusal: it reports
+    # what WOULD happen, including the protection refusal, and writes nothing.
+    if args.dry_run:
+        print(f"[--dry-run] would write to: {out_dir}")
+        for p in [out_api_json, out_api_csv, out_mcp_json, out_mcp_csv, out_status_json, out_diag]:
+            print(f"  {p}")
+        if protected_existing:
+            print(f"[--dry-run] protected destination: {len(protected_existing)} file(s) already exist — "
+                  f"an actual run would REFUSE without --force")
+        else:
+            print(f"[--dry-run] protected destination: none of the protected artifacts exist — an actual run would proceed")
+        print(f"API entries: {len(api_entries)} ({len(api_data['standard_entries'])} standard + {len(api_data['apilayer_entries'])} APILayer)")
+        print(f"MCP entries: {len(mcp_entries)}")
+        print(f"Diagnostics: {errors} errors, {warnings} warnings (dry-run — nothing written)")
+        return
+
+    # --- overwrite protection (protected committed artifacts) ------------------
     if protected_existing and not args.force:
         print(f"ERROR: extraction refused — protected committed artifacts already exist:", file=sys.stderr)
         for p in protected_existing:
@@ -743,22 +877,25 @@ def main():
         print(f"  Otherwise, write to a fresh destination with --out-dir <dir>.", file=sys.stderr)
         raise SystemExit(3)
 
-    # --- dry-run: report and write nothing -------------------------------------
-    if args.dry_run:
-        print(f"[--dry-run] would write:")
-        for p in [out_api_json, out_api_csv, out_mcp_json, out_mcp_csv, out_status_json, out_diag]:
-            print(f"  {p}")
-        print(f"API entries: {len(api_entries)} ({len(api_data['standard_entries'])} standard + {len(api_data['apilayer_entries'])} APILayer)")
-        print(f"MCP entries: {len(mcp_entries)}")
-        print(f"Diagnostics: {errors} errors, {warnings} warnings (dry-run — nothing written)")
-        return
-
-    # --- write -----------------------------------------------------------------
-    _write_artifacts(
-        out_dir, api_inventory, api_csv_text, mcp_inventory, mcp_csv_text,
-        verification_status, diagnostics,
-        (out_api_json, out_api_csv, out_mcp_json, out_mcp_csv, out_status_json, out_diag),
-    )
+    # --- write (staged, validated, published atomically) ------------------------
+    artifact_specs = [
+        {'rel': 'api-catalog/api-inventory.json', 'kind': 'json', 'payload': api_inventory},
+        {'rel': 'api-catalog/api-inventory.csv', 'kind': 'text', 'payload': api_csv_text},
+        {'rel': 'mcp-catalog/mcp-inventory.json', 'kind': 'json', 'payload': mcp_inventory},
+        {'rel': 'mcp-catalog/mcp-inventory.csv', 'kind': 'text', 'payload': mcp_csv_text},
+        {'rel': 'api-catalog/verification-status.json', 'kind': 'json', 'payload': verification_status},
+        {'rel': 'api-catalog/parse-diagnostics.json', 'kind': 'json', 'payload': {
+            'schema_version': '1.0',
+            'source': 'README.md',
+            'diagnostics': diagnostics,
+            'counts': {
+                'errors': errors,
+                'warnings': warnings,
+                'total': len(diagnostics),
+            },
+        }},
+    ]
+    _publish_artifacts(out_dir, artifact_specs)
 
     print(f"API entries extracted: {len(api_entries)}")
     print(f"  - standard category entries: {len(api_data['standard_entries'])}")

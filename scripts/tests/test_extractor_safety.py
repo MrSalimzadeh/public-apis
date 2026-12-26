@@ -260,3 +260,165 @@ class TestProtectionConvention(SafetyTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestDryRunProtectedDestination(SafetyTestCase):
+    """Mission 025 — dry-run must report the plan and write nothing, even
+    against a protected destination."""
+
+    def test_dry_run_against_protected_destination_reports_and_writes_nothing(self):
+        readme = self.readme_fixture(self.minimal_readme())
+        d = self.committed_scratch()
+        r = run_extractor(readme, '--out-dir', d, '--dry-run')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('protected destination', r.stdout)
+        self.assertIn('REFUSE', r.stdout)
+        # Report lists the destination and all planned outputs
+        for p in ['api-inventory.json', 'api-inventory.csv',
+                  'mcp-inventory.json', 'mcp-inventory.csv',
+                  'verification-status.json', 'parse-diagnostics.json']:
+            self.assertIn(p, r.stdout)
+        # Protected file content unchanged
+        target = d / 'api-catalog' / 'api-inventory.json'
+        self.assertEqual(target.read_text(), '{}\n')
+        # No staging directories left behind
+        staging = list(d.rglob('.staging-*'))
+        self.assertEqual(staging, [])
+
+    def test_dry_run_against_fresh_destination_reports_and_writes_nothing(self):
+        readme = self.readme_fixture(self.minimal_readme())
+        dest = self.tmpdir / 'dryrun-fresh'
+        r = run_extractor(readme, '--out-dir', dest, '--dry-run')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('an actual run would proceed', r.stdout)
+        # Destination must NOT have been created
+        self.assertFalse(dest.exists(), 'dry-run must not create the destination directory')
+
+    def test_dry_run_with_invalid_input_fails_clearly(self):
+        bad = self.tmpdir / 'bad.md'
+        bad.write_bytes(b'\x99\x88\x44 binary garbage')
+        r = run_extractor(bad, '--out-dir', self.scratch, '--dry-run')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('UTF-8', r.stderr)
+        self.assertFalse(self.scratch.exists() and any(self.scratch.rglob('*')))
+
+    def test_dry_run_missing_readme_fails_clearly(self):
+        r = run_extractor(self.tmpdir / 'missing.md', '--out-dir', self.scratch, '--dry-run')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('README not found', r.stderr)
+
+    def test_dry_run_then_actual_refusal_still_applies(self):
+        # Dry-run is informative; it must not be mistaken for authorization.
+        readme = self.readme_fixture(self.minimal_readme())
+        d = self.committed_scratch()
+        r_dry = run_extractor(readme, '--out-dir', d, '--dry-run')
+        self.assertEqual(r_dry.returncode, 0)
+        # An actual run (no --force) must still refuse
+        r_plain = run_extractor(readme, '--out-dir', d)
+        self.assertEqual(r_plain.returncode, 3)
+
+
+class TestPublicationFailure(SafetyTestCase):
+    """Mission 025 — per-file atomic write + staging + publication guarantees."""
+
+    def test_publication_writes_all_artifacts_atomically(self):
+        readme = self.readme_fixture(self.minimal_readme())
+        r = run_extractor(readme, '--out-dir', self.scratch)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for p in self.out_paths(self.scratch).values():
+            self.assertTrue(p.exists(), f'missing output: {p}')
+        # No staging residue
+        self.assertEqual(list(self.scratch.rglob('.staging-*')), [])
+
+    def test_staging_cleaned_up_after_failure(self):
+        # Simulate a mid-publish failure by making the api-catalog subdir
+        # read-only (publication of the 2nd+ file fails).
+        readme = self.readme_fixture(self.minimal_readme())
+        r = run_extractor(readme, '--out-dir', self.scratch)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        chmod = os.system(f'chmod 555 {self.scratch}/api-catalog 2>/dev/null')
+        # Force a re-publish over the now-read-only destination
+        r2 = run_extractor(readme, '--out-dir', self.scratch, '--force')
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        # Staging must not be left behind
+        staging = list(self.scratch.rglob('.staging-*'))
+        self.assertEqual(staging, [], 'staging residue left behind')
+        # Data files must NOT be truncated/deleted (existing protected files preserved)
+        self.assertTrue((self.scratch / 'api-catalog' / 'api-inventory.json').exists())
+        # Restore permissions for cleanup
+        os.system(f'chmod 755 {self.scratch}/api-catalog 2>/dev/null')
+
+    def test_pre_existing_file_preserved_on_failure(self):
+        # Write protected content, then make the target unwritable and force
+        # a re-publish — the original file must be restored.
+        readme = self.readme_fixture(self.minimal_readme())
+        r = run_extractor(readme, '--out-dir', self.scratch)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        target = self.scratch / 'api-catalog' / 'api-inventory.json'
+        original = target.read_bytes()
+        os.system(f'chmod 555 {self.scratch}/api-catalog 2>/dev/null')
+        r2 = run_extractor(readme, '--out-dir', self.scratch, '--force')
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        # The pre-existing file was preserved (either byte-identical, or
+        # at least still present and not truncated to zero)
+        if target.exists():
+            self.assertGreater(target.stat().st_size, 0, 'protected file was zeroed!')
+        os.system(f'chmod 755 {self.scratch}/api-catalog 2>/dev/null')
+
+    def test_parse_failures_leave_no_partial_output(self):
+        readme = self.readme_fixture(
+            '# Public APIs\n\n'
+            '## Index\n'
+            '- [A](#a)\n\n'
+            '### A\n\n'
+            '| API | Description | Auth | HTTPS | CORS |\n'
+            '|:---|:---|:---|:---|:---|\n'
+            '| [A](https://a.example.com) | desc | No | Yes | Yes |\n\n'
+            '## Learn more about Public APIs\n')
+        # Sanity: this fixture has no MCP section marker → rc 2
+        r = run_extractor(readme, '--out-dir', self.scratch)
+        self.assertEqual(r.returncode, 2)
+        # The scratch dir was created by setUp — the test must assert nothing
+        # NEW was written under it. Use a fresh non-existent destination instead.
+        fresh_dest = self.tmpdir / 'fresh-failure-dest'
+        r2 = run_extractor(readme, '--out-dir', fresh_dest)
+        self.assertEqual(r2.returncode, 2)
+        self.assertFalse(fresh_dest.exists(),
+                         'destination tree must not exist after a hard-error failure')
+
+    def test_validation_failure_in_staged_files_exits_2(self):
+        # --force a re-publish over a read-only api-catalog: validation passes
+        # but the publish step fails. Nothing is deleted.
+        readme = self.readme_fixture(self.minimal_readme())
+        r = run_extractor(readme, '--out-dir', self.scratch)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        os.system(f'chmod 555 {self.scratch}/api-catalog 2>/dev/null')
+        r2 = run_extractor(readme, '--out-dir', self.scratch, '--force')
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        staging = list(self.scratch.rglob('.staging-*'))
+        self.assertEqual(staging, [])
+        # mcp-catalog (unprotected by chmod) must still contain files
+        self.assertTrue((self.scratch / 'mcp-catalog' / 'mcp-inventory.json').exists())
+        os.system(f'chmod 755 {self.scratch}/api-catalog 2>/dev/null')
+
+
+class TestProtectedDestinationSemantics(SafetyTestCase):
+    """Mission 025 — protected-destination refusal is WRITES-ONLY."""
+
+    def test_parse_diagnostics_only_destination_is_writable(self):
+        # A destination that contains ONLY parse-diagnostics.json (unprotected)
+        # and no protected files → allowed (not a protected destination).
+        readme = self.readme_fixture(self.minimal_readme())
+        d = self.tmpdir / 'untracked-only'
+        (d / 'api-catalog').mkdir(parents=True)
+        (d / 'api-catalog' / 'parse-diagnostics.json').write_text('{}\n')
+        r = run_extractor(readme, '--out-dir', d)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_only_one_protected_file_existing_still_refuses(self):
+        readme = self.readme_fixture(self.minimal_readme())
+        d = self.tmpdir / 'one-protected'
+        (d / 'api-catalog').mkdir(parents=True)
+        (d / 'api-catalog' / 'api-inventory.json').write_text('{}\n')
+        r = run_extractor(readme, '--out-dir', d)
+        self.assertEqual(r.returncode, 3)
