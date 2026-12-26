@@ -3,7 +3,7 @@
 **Mission:** Deterministic failure injection, concurrency safety & recovery
 **Branch:** `arena/mission-009-013-public-apis-engineering`
 **HEAD (start):** `18ddf0a7c2a6d5c9f0edcf0b7cab2ff5b122a920`
-**HEAD (after commit):** `a644040b3e6770c4724284c36a742c87697a563b`
+**HEAD (after commit):** `045ca20d01ed40498e8066ea61994777d5ba65f5` (docs + feature commits below)
 **Base:** `48c3fcf` · 60 → 61 commits since base
 
 ---
@@ -212,6 +212,7 @@ test_cross_destination_independence   PASS (2 parallel dests → rc 0, rc 0)
 |---|---|---|
 | 1 | M026: extractor publication hardening — deterministic injection, lock, recovery, manifest | `d4e2c9bc` |
 | 2 | M026: EXTRACTOR_USAGE.md rewrite + Mission 026 FINAL_REPORT | `a644040b` |
+| 3 | M026: FINAL_REPORT — remote-push verification and HEAD SHAs | `045ca20d` |
 
 Consecutive small logically-separated commits; no force-push.
 
@@ -220,14 +221,14 @@ Consecutive small logically-separated commits; no force-push.
 `git ls-remote origin arena/mission-009-013-public-apis-engineering` after push:
 
 ```
-a644040b3e6770c4724284c36a742c87697a563b  refs/heads/arena/mission-009-013-public-apis-engineering
+045ca20d01ed40498e8066ea61994777d5ba65f5  refs/heads/arena/mission-009-013-public-apis-engineering
 ```
 
-Exactly `a644040b` (docs commit) is the remote HEAD — matches local HEAD. `git push origin` returned cleanly (no force-push; no fetch rejection).
+Exactly `045ca20d` (docs commit) is the remote HEAD — matches local HEAD. `git push origin` returned cleanly (no force-push; no fetch rejection).
 
 ## 14. Status
 
-- **HEAD:** `a644040b3e6770c4724284c36a742c87697a563b` (local == remote)
+- **HEAD:** `045ca20d01ed40498e8066ea61994777d5ba65f5` (local == remote)
 - **Working tree:** clean
 - **Committed artifacts:** 9/9 byte-identical (SHA-256 verified)
 - **Runtime bundle:** checksum `509428fa…` preserved, `--check` PASS
