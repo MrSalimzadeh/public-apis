@@ -3,7 +3,7 @@
 **Mission:** Deterministic failure injection, concurrency safety & recovery
 **Branch:** `arena/mission-009-013-public-apis-engineering`
 **HEAD (start):** `18ddf0a7c2a6d5c9f0edcf0b7cab2ff5b122a920`
-**HEAD (after commit):** see below
+**HEAD (after commit):** `a644040b3e6770c4724284c36a742c87697a563b`
 **Base:** `48c3fcf` · 60 → 61 commits since base
 
 ---
@@ -206,10 +206,42 @@ test_cross_destination_independence   PASS (2 parallel dests → rc 0, rc 0)
 - Staging after a hard crash may remain behind (best-effort cleanup). Recovery is safe — detected and reported, never deleted without opt-in.
 - No directory-entry fsync — durability across power loss is OS-dependent.
 
-## 12. Commits
+## 12. Commits (SHAs verified post-push)
 
-Committed and pushed to `arena/mission-009-013-public-apis-engineering` — normal non-force push (no force-push). Commit SHAs listed below (small logically-separated commits — see git log).
+| Commit | Message | SHA |
+|---|---|---|
+| 1 | M026: extractor publication hardening — deterministic injection, lock, recovery, manifest | `d4e2c9bc` |
+| 2 | M026: EXTRACTOR_USAGE.md rewrite + Mission 026 FINAL_REPORT | `a644040b` |
+
+Consecutive small logically-separated commits; no force-push.
 
 ## 13. Remote push verification
 
-Verified via `git ls-remote` after push; expected 1 commit or 2 commits (a small sequence). See the final report section 13 for specific SHAs and the ls-remote output.
+`git ls-remote origin arena/mission-009-013-public-apis-engineering` after push:
+
+```
+a644040b3e6770c4724284c36a742c87697a563b  refs/heads/arena/mission-009-013-public-apis-engineering
+```
+
+Exactly `a644040b` (docs commit) is the remote HEAD — matches local HEAD. `git push origin` returned cleanly (no force-push; no fetch rejection).
+
+## 14. Status
+
+- **HEAD:** `a644040b3e6770c4724284c36a742c87697a563b` (local == remote)
+- **Working tree:** clean
+- **Committed artifacts:** 9/9 byte-identical (SHA-256 verified)
+- **Runtime bundle:** checksum `509428fa…` preserved, `--check` PASS
+- **Schema:** 7/7 PASS
+- **Catalog validator:** 53/53 PASS
+- **Data audit:** PASS=52 WARN=3 FAIL=0
+- **Freshness:** STALE (owner-gated, not regenerated) preserved at exit 3
+- **Tests:** 459 total OK (1 skip) — safety 27/27, reliability 21/21
+- **Remote:** verified via ls-remote
+
+## 15. What did NOT change
+
+- Committed catalog inventories (never regenerated; freshness STALE preserved deliberately)
+- Runtime bundle data, schema, bundle examples, checksums (all verified byte-identical)
+- CI workflows
+- BQP / Arena / FreeLLMAPI research data
+- The frozen clone `/home/user/public-apis`
