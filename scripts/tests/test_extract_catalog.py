@@ -654,3 +654,97 @@ class TestExtractMcpEdges(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestCleanFieldContract(unittest.TestCase):
+    """Mission 010 completion — clean_field semantics: the docstring promises
+    None for empty/missing values, including values that become empty after
+    backtick stripping (backtick-only cells)."""
+
+    def test_none_and_empty_returns_none(self):
+        self.assertIsNone(ec.clean_field(None))
+        self.assertIsNone(ec.clean_field(''))
+        self.assertIsNone(ec.clean_field('   '))
+
+    def test_strips_backticks_and_trims(self):
+        self.assertEqual(ec.clean_field('  `https`  '), 'https')
+        self.assertEqual(ec.clean_field('`apiKey`'), 'apiKey')
+
+    def test_backtick_only_returns_none(self):
+        # Previously leaked through as '' — violates the documented contract
+        self.assertIsNone(ec.clean_field('`'))
+        self.assertIsNone(ec.clean_field('`  `'))
+        self.assertIsNone(ec.clean_field('``'))
+
+    def test_non_string_input_coerced(self):
+        self.assertEqual(ec.clean_field(42), '42')
+
+    def test_diag_with_none_diagnostics_does_not_crash(self):
+        # parse_api_row with diagnostics=None must not crash on garbage input
+        out = ec.parse_api_row('not a row', 1, 'Standard', 'standard', None)
+        self.assertIsNone(out)
+
+
+class TestSplitSectionsAndLineRanges(unittest.TestCase):
+    def test_missing_markers_return_empty_slices(self):
+        readme = 'no section markers here\n'
+        sections = ec.split_sections(readme)
+        self.assertEqual(sections['mcp_start'], -1)
+        self.assertEqual(sections['mcp'], '')
+        self.assertEqual(sections['index_start'], -1)
+        self.assertEqual(sections['index'], '')
+        self.assertEqual(sections['api_layer_start'], -1)
+        self.assertEqual(sections['api_layer'], '')
+
+    def test_index_and_apilayer_slices_are_source_positioned(self):
+        readme = (
+            '# Title\n'
+            '## Index\n'
+            '* [Cat1](#cat1)\n'
+            '### APILayer APIs\n'
+            '| [Svc](https://example.com/) | desc | call-link |\n'
+            '## MCP Servers\n'
+            '## Learn more about Public APIs\n'
+            'tail\n'
+            '## License\n'
+        )
+        sections = ec.split_sections(readme)
+        self.assertEqual(sections['index_start'], 8)  # 0-based char offset of "## Index"
+        self.assertIn('[Cat1](#cat1)', sections['index'])
+        self.assertEqual(sections['api_layer_start'], readme.find('### APILayer APIs'))
+        self.assertIn('Svc', sections['api_layer'])
+        # api_layer slice stops at (and excludes) the MCP marker
+        self.assertNotIn('## MCP Servers', sections['api_layer'])
+
+    def test_full_line_number_explicit(self):
+        readme = 'line1\nline2\nline3\nline4\n'
+        # slice starting at char 0 ('line1'), row at index 2 -> line 3
+        self.assertEqual(ec._full_line_number(readme, 0, 2), 3)
+        # slice starting at char 7 ('line2'), row at index 1 -> line 3
+        self.assertEqual(ec._full_line_number(readme, 7, 1), 3)
+
+    def test_section_line_range_missing_start_returns_none(self):
+        readme = '## A\n## B\n'
+        self.assertIsNone(ec._section_line_range(readme, '## NOT-THERE', '## B'))
+
+    def test_section_line_range_missing_end_returns_to_eof(self):
+        readme = '## A\nx\ny\n'  # 4 lines (3 newlines + trailing empty line)
+        start, end = ec._section_line_range(readme, '## A', '## NOT-THERE')
+        self.assertEqual(start, 1)
+        # end_line = number of lines + 1 (exclusive)
+        self.assertEqual(end, 4)
+
+
+class TestMcpInstallLinks(unittest.TestCase):
+    def test_multiple_install_markdown_links_all_extracted(self):
+        row = '| [MCP](https://mcp.example.com/) | desc | No | streamable-http | [Install](https://example.com/i) and [Docs](https://example.com/d) |'
+        diag = []
+        out = ec.parse_mcp_row(row, 1, diag)
+        self.assertIsNotNone(out)
+        self.assertIn('https://example.com/i', out['install_urls'])
+        self.assertIn('https://example.com/d', out['install_urls'])
+
+    def test_split_row_trailing_backslash_stays_literal(self):
+        out = ec.split_row('| a \\\\')
+        self.assertEqual(len(out), 1)
+        self.assertIn('\\', out[0])

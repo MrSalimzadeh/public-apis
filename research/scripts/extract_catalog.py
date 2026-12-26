@@ -170,7 +170,10 @@ def clean_field(value):
     v = str(value).strip()
     if v == '':
         return None
-    return re.sub(r'`', '', v).strip()
+    cleaned = re.sub(r'`', '', v).strip()
+    # A value that was only backticks (or backticks + whitespace) has no
+    # content — it must not leak through as an empty string.
+    return cleaned if cleaned else None
 
 def parse_api_row(line, line_number, category, section_kind, diagnostics=None):
     segments = split_row(line)
@@ -439,6 +442,20 @@ def main():
     api_entries = api_data['all']
     build_ids(api_entries, 'api', diagnostics)
     build_ids(mcp_entries, 'mcp', diagnostics)
+
+    # --- fail fast on hard errors: no partial publication -------------------
+    # A hard error means rows were dropped (or the source is unusable). We must
+    # not write inventories that look valid but are silently not
+    # complete — do not overwrite the committed artifacts.
+    errors = sum(1 for d in diagnostics if d['kind'] == 'error')
+    if errors:
+        errors_diag = [d for d in diagnostics if d['kind'] == 'error']
+        warnings = sum(1 for d in diagnostics if d['kind'] == 'warning')
+        print(f'ERROR: {errors} hard error(s) during extraction — no artifacts written', file=sys.stderr)
+        for d in errors_diag[:10]:
+            print(f"  line {d.get('line')}: [{d['kind']}] {d['message']}", file=sys.stderr)
+        print(f'Diagnostics: {errors} errors, {warnings} warnings', file=sys.stderr)
+        sys.exit(2)
 
     # --- JSON: API inventory --------------------------------------------------
     api_inventory = {
