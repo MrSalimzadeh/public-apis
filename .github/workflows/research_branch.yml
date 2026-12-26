@@ -102,7 +102,7 @@ jobs:
       - name: Extract catalog from README (independent, read-only)
         run: |
           mkdir -p /tmp/catalog-extract
-          cp research/scripts/extract_catalog.py README.md /tmp/catalog-extract/
+          cp research/scripts/extract_catalog.py research/scripts/atomic_write.py README.md /tmp/catalog-extract/
           cd /tmp/catalog-extract
           python3 extract_catalog.py README.md
       - name: Verify extracted counts match the committed inventory

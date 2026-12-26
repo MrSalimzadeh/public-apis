@@ -6,32 +6,36 @@ on:
   pull_request:
     branches: [ master ]
 
+permissions:
+  contents: read
+
 env:
   FILENAME: README.md
+  PYTHON_VERSION: '3.12'
 
 jobs:
   tests:
     name: 'Validate README.md changes'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    # actions/checkout v4.4.0 (full SHA pin)
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+    # actions/setup-python v5.6.0 (full SHA pin)
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Install dependencies
-        run: python -m pip install -r scripts/requirements.txt
+    - name: Install dependencies
+      run: python -m pip install -r scripts/requirements.txt
 
-      - name: Validate Markdown format
-        run: python scripts/validate/format.py ${FILENAME}
+    - name: Validate Markdown format
+      run: python scripts/validate/format.py ${FILENAME}
 
-      - name: Validate pull request changes
-        run: scripts/github_pull_request.sh ${{ github.repository }} ${{ github.event.pull_request.number }} ${FILENAME}
-        if: github.event_name == 'pull_request'
+    - name: Validate pull request changes
+      run: scripts/github_pull_request.sh ${{ github.repository }} ${{ github.event.pull_request.number }} ${FILENAME}
+      if: github.event_name == 'pull_request'
 
-      - name: Checking if push changes are duplicated
-        run: python scripts/validate/links.py ${FILENAME} --only_duplicate_links_checker
-        if: github.event_name == 'push'
+    - name: Checking if push changes are duplicated
+      run: python scripts/validate/links.py ${FILENAME} --only_duplicate_links_checker
+      if: github.event_name == 'push'
