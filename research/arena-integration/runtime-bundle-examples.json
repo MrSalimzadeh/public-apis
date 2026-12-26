@@ -2,7 +2,7 @@
   "bundle_version": "2.0.0",
   "catalog_version": "1.0.0",
   "description": "Representative examples for every important classification. Every example record is a verbatim copy of an actual bundle record (catalog_id preserved). Classifications with no real record are documented explicitly as absent — never fabricated.",
-  "bundle_checksum_sha256": "6aab23738ba20d0bb23631e8f604f222468e76b8c2b51ea07254a3836c62af91",
+  "bundle_checksum_sha256": "509428faa091e5ae87098b0dfb8a8bed89ccc251c3121a4af3190351d45151d4",
   "examples": [
     {
       "label": "explicitly anonymous API (auth == \"No\")",

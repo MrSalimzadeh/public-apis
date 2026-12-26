@@ -9,13 +9,16 @@ Reads the research inventories and produces the normalized runtime bundle JSON
 
 Determinism contract:
   - Given the same source data and git HEAD, regeneration produces IDENTICAL
-    bundle bytes except for the `generated_at` field (excluded from checksum).
+    checksum-relevant bytes except for `generated_at` and the mutable
+    `source.ref` branch name (both excluded from the checksum; see
+    canonical_payload()).
   - The SHA-256 integrity checksum is computed over the canonical payload:
-      the bundle with `generated_at` and `bundle_checksum_sha256` removed,
-      serialized as UTF-8 JSON with recursively sorted keys, no whitespace,
-      array order preserved (source order).
-  - Independent verification: parse the bundle, delete the two excluded fields,
-    canonical-serialize, SHA-256 hex, compare with `bundle_checksum_sha256`.
+      the bundle with `generated_at`, `bundle_checksum_sha256` and the mutable
+      `source.ref` removed, serialized as UTF-8 JSON with recursively sorted
+      keys, no whitespace, array order preserved (source order).
+  - Independent verification: parse the bundle, strip the mutable fields
+    (generated_at, bundle_checksum_sha256, source.ref), canonical-serialize,
+    SHA-256 hex, compare with `bundle_checksum_sha256`.
 
 Usage:
     python3 research/scripts/generate_runtime_bundle.py [--output PATH] [--check]
@@ -67,8 +70,25 @@ def sha256_hex(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 def canonical_payload(bundle):
-    """Bundle minus the non-deterministic fields."""
+    """Bundle minus the non-deterministic fields.
+
+    NON-DETERMINISTIC (excluded from checksum):
+      - generated_at     : changes per generation
+      - bundle_checksum_sha256 : self-referential integrity field
+      - source.ref       : mutable checkout branch name; changes on branch
+                          switch without changing the underlying data/source.
+                          The field is still carried in the bundle for humans
+                          (it is honest provenance) — it is simply not part of
+                          the identity of the bundle.
+
+    Everything else — including source.commit (pinned by git history) and
+    source.artifacts (sha256 of the committed inventories) — is part of the
+    canonical payload.
+    """
     p = {k: v for k, v in bundle.items() if k not in ('generated_at', 'bundle_checksum_sha256')}
+    source = dict(p.get('source') or {})
+    source.pop('ref', None)
+    p['source'] = source
     return canonical_json(p)
 
 def bundle_checksum(bundle):
@@ -412,7 +432,8 @@ def build_bundle():
 
     statistics = build_statistics(apis, mcp_servers, categories)
 
-    generated_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.') + f'{datetime.now(timezone.utc).microsecond:06d}Z'
+    now = datetime.now(timezone.utc)
+    generated_at = now.strftime('%Y-%m-%dT%H:%M:%S.') + f'{now.microsecond:06d}Z'
 
     bundle = {
         'bundle_version': BUNDLE_VERSION,

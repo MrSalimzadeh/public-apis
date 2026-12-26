@@ -365,7 +365,12 @@ def main():
           f'{len(tools_empty_claim_http)} of {raw_http} raw-HTTP-label records')
 
     # --- checksum correctness ----------------------------------------------
+    # Recompute with the SAME canonicalization as the generator: bundle minus
+    # (generated_at, bundle_checksum_sha256, source.ref), sorted keys, no whitespace.
     payload = {k: v for k, v in bundle.items() if k not in ('generated_at', 'bundle_checksum_sha256')}
+    source = dict(payload.get('source') or {})
+    source.pop('ref', None)
+    payload['source'] = source
     recomputed = sha256_hex(canonical_json(payload))
     check('bundle checksum correctness (independently recomputed)',
           recomputed == bundle['bundle_checksum_sha256'],
