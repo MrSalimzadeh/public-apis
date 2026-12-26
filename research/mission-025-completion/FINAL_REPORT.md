@@ -3,7 +3,7 @@
 **Mission:** Transactional output, dry-run correctness & failure-injection hardening
 **Branch:** `arena/mission-009-013-public-apis-engineering`
 **HEAD (before M025 work / at commit time):** `a5cd58b6f0c92bc300a9b01c1f3248d6aaff60ee`
-**HEAD (after M025 commit):** see below
+**HEAD (after M025 commit):** `3f906bed9cc04deeef7f0c23d726c3d2a3b794a0`
 **Base:** `48c3fcf` · 59 → 60 commits since base
 
 ---
@@ -148,9 +148,12 @@ Verification: `diff /tmp/m025-hashes-before.txt /tmp/m025-hashes-after-phase4.tx
 
 ## 11. Commit
 
-Committed on `arena/mission-009-013-public-apis-engineering`; pushed with a
-normal non-force push (no force-push); remote HEAD verified by
-`git ls-remote` after push.
+Committed on `arena/mission-009-013-public-apis-engineering` as
+`3f906bed9cc04deeef7f0c23d726c3d2a3b794a0`; pushed with a normal non-force
+push (`a5cd58b6..3f906bed`); remote HEAD verified by `git ls-remote`
+(`3f906bed9cc04deeef7f0c23d726c3d2a3b794a0`) and GitHub Contents API after push.
+Commit: `feat(mission-025): transactional output, dry-run correctness,
+failure-injection hardening` — 4 files changed, +666/-101.
 
 ## 12. Remaining risks and owner decisions
 
