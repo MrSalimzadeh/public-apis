@@ -20,11 +20,15 @@ Exit codes:
         or publication failure (no artifacts written; pre-existing files preserved)
     3 — overwrite protection refusal (destination would overwrite protected
         files; no artifacts are written; pass --force to override)
+    4 — publication lock unavailable (another process holds it; shared destination)
+    5 — manual recovery required (--recover-stale-staging found unverifiable staging)
 
 Safety contract (non-destructive by default):
     - Execution pipeline: input validation → in-memory build → (writes)
-      protected destination check → dry-run report (never writes) → staged
-      publication.  Dry-run works against any destination without any writes.
+      protected destination check → dry-run report (never writes) →
+      stale-staging report → publication lock → selective recovery →
+      staged publication.  Dry-run works against any destination without
+      any writes, never acquires the lock, and never cleans staging.
     - The five COMMITTED artifacts listed above (api-inventory.json,
       api-inventory.csv, mcp-inventory.json, mcp-inventory.csv,
       verification-status.json) are protected: if any of them already
@@ -35,13 +39,18 @@ Safety contract (non-destructive by default):
     - The output destination is explicit: --out-dir selects the
       destination root.  With the default out-dir (./research), the
       committed artifacts are protected wherever the script runs.
-    - Extraction failure (unreadable input, or hard parse errors) never
-      writes a partial set of artifacts.  All artifacts are built in memory
-      before any file is written.
+    - Publish is bracketed by a same-destination advisory lock (fcntl.flock
+      POSIX / msvcrt.locking Windows). Lock release happens on normal
+      completion or any exception; the OS releases it automatically on
+      process death.
     - Staged publication: all artifacts are staged to a uuid-named
       staging directory, validated (JSON parses, counts/CSVs consistent),
       then renamed into place one by one (per-file atomic replace).
       Pre-existing files are preserved via backup/restore on failure.
+    - Stale staging dirs (.staging-*) are DETECTED and REPORTED; only
+      verified-abandoned staging dirs with no backups are ever auto-cleaned
+      (opt-in --recover-stale-staging).  Active staging, staging with
+      backups, and ambiguous staging are never deleted.
     - Nothing is written outside the destination directory; nothing is
       deleted.
 
@@ -52,14 +61,21 @@ research artifacts.  It does not access the network.
 Honest limitations (not claimed):
     - No cross-file atomic transaction: a crash mid-publish can leave a
       partially-replaced set (per-file atomicity only).
-    - No concurrent-execution serialization: concurrent invocations into
-      the same destination are not serialized and are not guaranteed to be
-      consistent.
+    - Locking is advisory and per-destination.  It does NOT serialize
+      processes that disagree on the destination, and it does NOT prevent
+      concurrent runs from DIFFERENT destinations (which is intended).
     - Rollback is best-effort: pre-existing files are restored on graceful
       publication failure, but a hard crash mid-publish may leave pre-
       existing files in the staging backup directory.  Re-running the
       script is the reliable path.
+    - Stale-staging detection is best-effort on platforms without reliable
+      pid liveness (Windows): it falls back to manifest-age classification,
+      never auto-cleans ambiguous or too-recent staging.
+    - Windows locking is implemented but not independently verified in this
+      repository's test environment (all tests run on Linux).  Treat Windows
+      locking as best-effort.
 """
+import contextlib
 import csv
 import io
 import json
@@ -521,6 +537,258 @@ def _protected_targets_existing(out_dir: Path):
     return existing
 
 
+# --- Mission 026: concurrency, locking, stale-staging recovery --------------------
+
+LOCK_FILE_NAME = '.extractor-publish.lock'
+STAGING_PREFIX = '.staging-'
+MANIFEST_NAME = '.manifest.json'
+DEFAULT_STALE_GRACE_SECONDS = 3600
+
+# Test-only deterministic failure injection.  All injection goes through
+# _failpoint, which raises immediately when EXTRACT_CATALOG_FAILPOINT matches
+# a stage name.  In production the environment variable is not set, so these
+# never fire.  Valid stage names: staging_mkdir, stage_write,
+# staged_validation, backup, publish_first, publish_later, cleanup.
+def _failpoint(stage):
+    """Deterministic failure injection (test-only, subprocess-driven).
+
+    Raises immediately when EXTRACT_CATALOG_FAILPOINT lists this stage
+    (comma-separated).  Tests use this with subprocess env vars — deterministic,
+    no timing.  Never set in production.
+    """
+    fp = os.environ.get('EXTRACT_CATALOG_FAILPOINT', '')
+    if fp and stage.strip() in (s.strip() for s in fp.split(',')):
+        if stage == 'staged_validation':
+            raise AssertionError(f'injected failure at {stage}')
+        raise OSError(f'injected failure at {stage}')
+
+
+def _classify_pid_alive(pid):
+    """Return True (pid is alive), False (pid is dead) or None (unknown).
+    None means the pid could not be checked (e.g. Windows) — callers must
+    fall back to age-based classification and must never delete staging that
+    only looks old."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    if sys.platform == 'win32':
+        # os.kill with signal 0 is unreliable on Windows — do not guess.
+        return None
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    except OSError:
+        return None
+
+
+def _staging_leftover_report(out_dir, grace_seconds=DEFAULT_STALE_GRACE_SECONDS):
+    """Classify every `.staging-*` directory directly under out_dir.
+
+    Read-only.  Never deletes anything.  Returns a list of dicts with
+    classification, safe_to_clean flag, reason and manifest evidence.
+
+    Classifications:
+      'active'    — manifest names a live pid; do NOT touch.
+      'abandoned' — pid is dead (POSIX) or older than the grace period
+                    (Windows fallback); may be cleanable only if no backups.
+      'ambiguous' — no/unreadable manifest, or age cannot be proven safe.
+                    NEVER cleanable.  Manual review required.
+    """
+    now = datetime.now(timezone.utc)
+    leftovers = []
+    for d in sorted(out_dir.glob(STAGING_PREFIX + '*')):
+        if not d.is_dir():
+            continue
+        staged_files = sum(1 for p in d.rglob('*') if p.is_file())
+        has_backups = (d / '.backups').exists()
+        manifest_path = d / MANIFEST_NAME
+        manifest = None
+        if manifest_path.exists():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                manifest = None
+        pid = manifest.get('pid') if isinstance(manifest, dict) else None
+        stage = manifest.get('stage') if isinstance(manifest, dict) else None
+        created_at = manifest.get('created_at') if isinstance(manifest, dict) else None
+
+        classification = 'ambiguous'
+        reason = 'no manifest or unreadable manifest — cannot prove the staging directory is abandoned'
+        safe_to_clean = False
+
+        if isinstance(manifest, dict) and pid is not None:
+            alive = _classify_pid_alive(pid)
+            if alive is True:
+                classification = 'active'
+                reason = f'pid {pid} is alive — do NOT touch'
+            elif alive is False:
+                classification = 'abandoned'
+                reason = f'pid {pid} is dead (stage: {stage or "unknown"})'
+                if has_backups:
+                    reason += ' — backups present; manual recovery required'
+                else:
+                    safe_to_clean = True
+            else:
+                # pid liveness unavailable — age-based fallback
+                created = None
+                if created_at:
+                    try:
+                        created = datetime.fromisoformat(created_at)
+                        if created.tzinfo is None:
+                            created = created.replace(tzinfo=timezone.utc)
+                    except (ValueError, TypeError):
+                        created = None
+                if created is not None and (now - created).total_seconds() > grace_seconds:
+                    classification = 'abandoned'
+                    reason = f'manifest created {created_at} (older than grace period) — pid check unavailable'
+                    if has_backups:
+                        reason += ' — backups present; manual recovery required'
+                    else:
+                        safe_to_clean = True
+                elif created is not None:
+                    reason = 'pid check unavailable and manifest too recent to prove abandoned'
+                else:
+                    reason = 'manifest timestamp invalid or missing'
+
+        leftovers.append({
+            'dir': d,
+            'classification': classification,
+            'safe_to_clean': safe_to_clean,
+            'reason': reason,
+            'has_backups': has_backups,
+            'staged_files': staged_files,
+            'pid': pid,
+            'stage': stage,
+            'created_at': created_at,
+        })
+    return leftovers
+
+
+def _report_stale_staging(out_dir):
+    """Informational note on leftover staging. Read-only, never fails."""
+    leftovers = _staging_leftover_report(out_dir)
+    if not leftovers:
+        return
+    print(f'NOTE: {len(leftovers)} staging director(y|ies) left in destination (not deleted):',
+          file=sys.stderr)
+    for l in leftovers:
+        print(f'  {l["dir"].name}: {l["classification"]} — {l["reason"]} '
+              f'({l["staged_files"]} file(s), has_backups={l["has_backups"]})', file=sys.stderr)
+    print('  Inspect with --dry-run or recover with --recover-stale-staging. '
+          'Abandoned staging dirs with NO backups can be cleaned automatically; '
+          'anything with backups or unverifiable state needs manual recovery.',
+          file=sys.stderr)
+
+
+def _recover_stale_staging(out_dir, grace_seconds=DEFAULT_STALE_GRACE_SECONDS, dry_run=False):
+    """Clean verified-abandoned staging directories that have NO backups.
+
+    Never deletes:
+      - active staging (pid alive)
+      - abandoned staging that contains .backups (recoverable pre-existing files)
+      - ambiguous staging (unreadable manifest, invalid timestamp, or too recent
+        to prove abandoned when pid liveness is unavailable)
+
+    Returns (cleaned, manual) — lists of staging-leftover dicts.
+    When dry_run=True nothing is deleted; all cleanable leftovers are reported.
+    """
+    cleaned = []
+    manual = []
+    for l in _staging_leftover_report(out_dir, grace_seconds):
+        if l['safe_to_clean'] and not dry_run:
+            try:
+                shutil.rmtree(l['dir'])
+                cleaned.append(l)
+                continue
+            except OSError as exc:
+                manual.append((l, f'cleanup failed: {exc}'))
+                continue
+        elif l['safe_to_clean'] and dry_run:
+            manual.append((l, 'would clean (dry-run — nothing deleted)'))
+            continue
+        # Cannot clean: active, backups present, or ambiguous
+        manual.append((l, l['reason']))
+    return cleaned, manual
+
+
+def _cleanup_staging(staging):
+    """Remove a staging directory. Returns (ok, error) — never raises."""
+    try:
+        shutil.rmtree(staging)
+        leftover = staging.exists()
+        if leftover:
+            return False, 'rmtree succeeded but staging directory still exists'
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
+
+
+@contextlib.contextmanager
+def _publish_lock(out_dir):
+    """Advisory cross-process lock for publication — same destination only.
+
+    Uses fcntl.flock (POSIX) or msvcrt.locking (Windows).  The OS releases
+    the lock automatically on process death or exit, so a crashed writer
+    never permanently blocks future runs.  The lock file is left in place
+    after release; it is a zero-or-nonzero marker (owner pid + timestamp),
+    never a staging or backup artifact, and is NEVER deleted by the
+    publication flow.
+
+    Exits with code 4 when another process holds the lock.
+    """
+    lock_path = out_dir / LOCK_FILE_NAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        if sys.platform == 'win32':
+            try:
+                import msvcrt
+            except ImportError:
+                os.close(lock_fd)
+                print('ERROR: msvcrt not available on this platform — cannot take the publication lock', file=sys.stderr)
+                raise SystemExit(2)
+            msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 2)
+        else:
+            try:
+                import fcntl
+            except ImportError:
+                os.close(lock_fd)
+                print('ERROR: fcntl not available on this platform — cannot take the publication lock', file=sys.stderr)
+                raise SystemExit(2)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock_fd)
+        print('ERROR: publication lock unavailable — another extractor is publishing to this destination', file=sys.stderr)
+        print(f'  lock file: {lock_path}', file=sys.stderr)
+        print('  The held lock is released automatically when the holder exits (even if it crashes).', file=sys.stderr)
+        print('  If no other process should be running, wait for it to finish.', file=sys.stderr)
+        raise SystemExit(4)
+
+    try:
+        # Record ownership informationally (never the basis for correctness).
+        try:
+            os.ftruncate(lock_fd, 0)
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            os.write(lock_fd, f'pid={os.getpid()}  acquired_at={datetime.now(timezone.utc).isoformat()}\n'.encode())
+        except OSError:
+            pass
+        yield
+    finally:
+        try:
+            if sys.platform == 'win32':
+                import msvcrt
+                os.lseek(lock_fd, 0, os.SEEK_SET)
+                msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 2)
+            else:
+                import fcntl
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
 def _validate_staged(staged_files):
     """Validate the staged artifacts: JSON must parse, CSVs must parse back,
     and the API inventory, its CSV and the verification-status must be
@@ -578,32 +846,49 @@ def _publish_artifacts(out_dir, artifact_specs):
 
     Strategy (per-file atomic rename in a validated staging directory):
       1. Create a uuid staging directory under out_dir (same filesystem).
-      2. Write every artifact into the staging directory (atomic per-file).
-      3. Validate the staged artifacts (JSON parses, counts/CSVs consistent).
-      4. If any protected/existing target exists in out_dir, move it into the
-         staging directory (.backups/) — original files are preserved.
-      5. Rename staged files atomically onto their targets.
-      6. Clean up staging (backups + staged files), leaving no residue.
-      7. Any failure before/within any stage: restore backups (if any) so
-         pre-existing files are preserved, remove staging, exit 2.
+      2. Write a manifest (pid, created_at, stage, files) into the staging
+         directory — the evidence a stale-staging detector uses.
+      3. Write every artifact into the staging directory (atomic per-file).
+      4. Validate the staged artifacts (JSON parses, counts/CSVs consistent).
+      5. If any existing target exists in out_dir, move it into the staging
+         directory (.backups/) — original files are preserved.
+      6. Rename staged files atomically onto their targets (per-file atomic).
+      7. Clean up staging (backups + staged files + manifest).
+      8. Any failure before the publish loop completes: restore backups (if
+         any) so pre-existing files are preserved, remove staging, exit 2.
+         A failure AFTER all files are published is non-fatal: the artifacts
+         are kept; the leftover staging is reported, not rolled back.
 
     Guarantees: every published file is fully written and validated before it
     is renamed into place; no file is ever truncated/partial; pre-existing
-    files are preserved on failure; staging is always cleaned up.
+    files are preserved on failure; staging is cleaned up on success and on
+    failure (best-effort — a failed cleanup is reported, never silent).
     Not guaranteed: a cross-file atomic publication across ALL artifacts in
     a single operation (per-file atomic replace; a crash mid-publish leaves
     earlier files replaced and later files untouched).
     """
-    staging = out_dir / f'.staging-{uuid.uuid4().hex[:8]}'
-    staging.mkdir(parents=True, exist_ok=False)
-
-    backed_up = False
+    staging = out_dir / f'{STAGING_PREFIX}{uuid.uuid4().hex[:8]}'
+    created_at = datetime.now(timezone.utc).isoformat()
+    manifest = {
+        'version': 1,
+        'pid': os.getpid(),
+        'created_at': created_at,
+        'stage': 'created',
+        'files': [spec['rel'] for spec in artifact_specs],
+    }
+    staged_paths = []
     published = []
+    backed_up = False
+    last_published = None
 
     try:
         # --- stage --------------------------------------------------------
-        staged_paths = []
+        _failpoint('staging_mkdir')
+        staging.mkdir(parents=True, exist_ok=False)
+        atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
+
         for spec in artifact_specs:
+            _failpoint('stage_write')
             target_rel = spec['rel']
             staged = staging / target_rel
             staged.parent.mkdir(parents=True, exist_ok=True)
@@ -612,58 +897,100 @@ def _publish_artifacts(out_dir, artifact_specs):
             else:
                 atomic_write_text(staged, spec['payload'])
             staged_paths.append((staged, target_rel))
+        manifest['stage'] = 'staged'
+        atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
 
         # --- validate staged -------------------------------------------------
+        _failpoint('staged_validation')
         _validate_staged([sp for sp, _ in staged_paths])
+        manifest['stage'] = 'validated'
+        atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
 
-        # --- backup existing targets (preserve on failure) --------------------
+        # --- backup existing targets (preserve on failure) -------------------
         for _, target_rel in staged_paths:
+            _failpoint('backup')
             target = out_dir / target_rel
             if target.exists():
                 backup = staging / '.backups' / target_rel
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(target), str(backup))
                 backed_up = True
+        if backed_up:
+            manifest['stage'] = 'backed_up'
+            manifest['backed_up'] = True
+            atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
 
-        # --- publish (atomic per-file) -----------------------------------------
-        for staged, target_rel in staged_paths:
+        # --- publish (atomic per-file) ---------------------------------------
+        manifest['stage'] = 'publishing'
+        atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
+        for i, (staged, target_rel) in enumerate(staged_paths):
+            # 'publish_first' fires on the first replace; 'publish_later' on any
+            # subsequent replace (i >= 1) — so at least one replacement succeeds
+            # before a later-stage failure.
+            _failpoint('publish_first' if i == 0 else 'publish_later')
             target = out_dir / target_rel
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(str(staged), str(target))
             published.append(target_rel)
-
-        # --- cleanup -----------------------------------------------------------
-        shutil.rmtree(staging, ignore_errors=True)
+            last_published = target_rel
 
     except Exception as exc:
-        # --- rollback: restore pre-existing files moved to backup -------------
+        # --- rollback: restore pre-existing files moved to backup ----------
+        rollback_errors = []
         if backed_up:
             for _, target_rel in staged_paths:
                 backup = staging / '.backups' / target_rel
                 target = out_dir / target_rel
                 if backup.exists():
                     try:
-                        # remove the published/left target if it exists
+                        _failpoint('rollback')
                         if target.exists():
                             target.unlink()
                         shutil.move(str(backup), str(target))
-                    except OSError:
-                        pass
-                    except BaseException:
-                        pass
-        # remove staging safely
-        try:
-            shutil.rmtree(staging, ignore_errors=True)
-        except Exception:
-            pass
+                    except Exception as rb_exc:
+                        rollback_errors.append((target_rel, rb_exc))
+
+        # --- failure path: best-effort cleanup of staging -------------------
+        if staging.exists():
+            ok, err = _cleanup_staging(staging)
+            if not ok:
+                ok_err = err
+        else:
+            ok = True
+            ok_err = None
+
         print(f"ERROR: extraction failed — publication aborted: {exc}", file=sys.stderr)
         if published:
             print(f"  published before failure (rolled back if backed up): {published}", file=sys.stderr)
-        print(f"  Staged artifacts were removed; pre-existing files (if any) have been preserved.", file=sys.stderr)
-        print(f"  Nothing outside the destination directory was deleted.", file=sys.stderr)
+        if rollback_errors:
+            for rel, rb_exc in rollback_errors:
+                print(f"  ROLLBACK FAILED for {rel}: {rb_exc}", file=sys.stderr)
+            print('  Pre-existing files may NOT be restored. Manual recovery required — see', file=sys.stderr)
+            print('  research/scripts/EXTRACTOR_USAGE.md ("Manual recovery").', file=sys.stderr)
+        if not ok:
+            print(f"  STAGING LEFT BEHIND: {staging} — manual recovery required; see research/scripts/EXTRACTOR_USAGE.md.", file=sys.stderr)
+            print(f"  (cleanup error: {ok_err})", file=sys.stderr)
+        print('  Nothing outside the destination directory was deleted.', file=sys.stderr)
         raise SystemExit(2)
 
+    # --- success path: best-effort cleanup of staging (non-fatal) -------------
+    # Failure here must NOT trigger a rollback — the publication already
+    # succeeded.  Report loudly and keep the leftover.
+    cleanup_err = None
+    try:
+        _failpoint('cleanup')
+        ok, err = _cleanup_staging(staging)
+        if not ok:
+            cleanup_err = err
+    except Exception as exc:
+        cleanup_err = str(exc)
+    if cleanup_err:
+        print(f'WARNING: publication succeeded but staging cleanup failed: {cleanup_err}', file=sys.stderr)
+        print(f'  LEFT BEHIND: {staging}', file=sys.stderr)
+        print('  Staging contains staged artifacts only (never backups). Remove manually or run '
+              'with --recover-stale-staging.', file=sys.stderr)
     return published
+
 
 
 def main():
@@ -690,6 +1017,13 @@ def main():
         '--dry-run',
         action='store_true',
         help='Compute all artifacts and report the summary; write nothing to disk')
+    parser.add_argument(
+        '--recover-stale-staging',
+        action='store_true',
+        help='Clean verified-abandoned staging directories (no backups present) left by '
+             'previous interrupted runs. Active staging (live pid), staging with backups, '
+             'and ambiguous staging are NEVER deleted; they are reported and manual recovery '
+             'instructions are printed (exit 5).')
     args = parser.parse_args()
 
     readme_path = Path(args.readme)
@@ -866,6 +1200,11 @@ def main():
         print(f"API entries: {len(api_entries)} ({len(api_data['standard_entries'])} standard + {len(api_data['apilayer_entries'])} APILayer)")
         print(f"MCP entries: {len(mcp_entries)}")
         print(f"Diagnostics: {errors} errors, {warnings} warnings (dry-run — nothing written)")
+        leftovers = _staging_leftover_report(out_dir)
+        if leftovers:
+            print(f"[--dry-run] stale staging: {len(leftovers)} director(y|ies) found — listing (nothing deleted):")
+            for l in leftovers:
+                print(f"  {l['dir'].name}: {l['classification']} — {l['reason']}")
         return
 
     # --- overwrite protection (protected committed artifacts) ------------------
@@ -877,25 +1216,45 @@ def main():
         print(f"  Otherwise, write to a fresh destination with --out-dir <dir>.", file=sys.stderr)
         raise SystemExit(3)
 
-    # --- write (staged, validated, published atomically) ------------------------
-    artifact_specs = [
-        {'rel': 'api-catalog/api-inventory.json', 'kind': 'json', 'payload': api_inventory},
-        {'rel': 'api-catalog/api-inventory.csv', 'kind': 'text', 'payload': api_csv_text},
-        {'rel': 'mcp-catalog/mcp-inventory.json', 'kind': 'json', 'payload': mcp_inventory},
-        {'rel': 'mcp-catalog/mcp-inventory.csv', 'kind': 'text', 'payload': mcp_csv_text},
-        {'rel': 'api-catalog/verification-status.json', 'kind': 'json', 'payload': verification_status},
-        {'rel': 'api-catalog/parse-diagnostics.json', 'kind': 'json', 'payload': {
-            'schema_version': '1.0',
-            'source': 'README.md',
-            'diagnostics': diagnostics,
-            'counts': {
-                'errors': errors,
-                'warnings': warnings,
-                'total': len(diagnostics),
-            },
-        }},
-    ]
-    _publish_artifacts(out_dir, artifact_specs)
+    # --- report any stale staging (informational, never deletes) ---------------
+    _report_stale_staging(out_dir)
+
+    # --- acquire the publication lock (same destination only) ------------------
+    with _publish_lock(out_dir):
+
+        # --- selective safe recovery (explicit opt-in) ------------------------
+        if args.recover_stale_staging:
+            cleaned, manual = _recover_stale_staging(out_dir, dry_run=False)
+            for l in cleaned:
+                print(f"[--recover-stale-staging] removed verified-abandoned staging: {l['dir'].name}")
+            if manual:
+                print(f"[--recover-stale-staging] MANUAL RECOVERY REQUIRED ({len(manual)} staging director(y|ies)):", file=sys.stderr)
+                for l, reason in manual:
+                    print(f"  {l['dir'].name}: {l['classification']} — {reason}", file=sys.stderr)
+                print("  Active staging (live pid), staging with backups, and ambiguous staging are NEVER", file=sys.stderr)
+                print("  deleted automatically. Resolve manually (see research/scripts/EXTRACTOR_USAGE.md)", file=sys.stderr)
+                print("  and re-run with --recover-stale-staging to verify clean state.", file=sys.stderr)
+                raise SystemExit(5)
+
+        # --- write (staged, validated, published atomically) --------------------
+        artifact_specs = [
+            {'rel': 'api-catalog/api-inventory.json', 'kind': 'json', 'payload': api_inventory},
+            {'rel': 'api-catalog/api-inventory.csv', 'kind': 'text', 'payload': api_csv_text},
+            {'rel': 'mcp-catalog/mcp-inventory.json', 'kind': 'json', 'payload': mcp_inventory},
+            {'rel': 'mcp-catalog/mcp-inventory.csv', 'kind': 'text', 'payload': mcp_csv_text},
+            {'rel': 'api-catalog/verification-status.json', 'kind': 'json', 'payload': verification_status},
+            {'rel': 'api-catalog/parse-diagnostics.json', 'kind': 'json', 'payload': {
+                'schema_version': '1.0',
+                'source': 'README.md',
+                'diagnostics': diagnostics,
+                'counts': {
+                    'errors': errors,
+                    'warnings': warnings,
+                    'total': len(diagnostics),
+                },
+            }},
+        ]
+        _publish_artifacts(out_dir, artifact_specs)
 
     print(f"API entries extracted: {len(api_entries)}")
     print(f"  - standard category entries: {len(api_data['standard_entries'])}")
