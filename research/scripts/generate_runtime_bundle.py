@@ -37,6 +37,13 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from atomic_write import atomic_write_text
+except ImportError:
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from atomic_write import atomic_write_text
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 API_INVENTORY = REPO_ROOT / 'research' / 'api-catalog' / 'api-inventory.json'
 MCP_INVENTORY = REPO_ROOT / 'research' / 'mcp-catalog' / 'mcp-inventory.json'
@@ -470,7 +477,7 @@ def main():
     # write bundle (deterministic except generated_at)
     new_bytes = json.dumps(bundle, indent=2, ensure_ascii=False) + '\n'
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(new_bytes, encoding='utf-8')
+    atomic_write_text(output_path, new_bytes)
     print(f'bundle written: {output_path}')
     print(f'  records: {bundle["entry_count"]}  (apis {len(bundle["apis"])}, mcp {len(bundle["mcp_servers"])})')
     print(f'  checksum: {bundle["bundle_checksum_sha256"]}')

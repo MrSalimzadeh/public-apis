@@ -22,6 +22,12 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from atomic_write import atomic_write_text, atomic_write_json
+except ImportError:  # when imported as a module from a different cwd
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from atomic_write import atomic_write_text, atomic_write_json
+
 LINK_RE = re.compile(r'\[(.+?)\]\((.+?)\)')
 
 # --- diagnostics --------------------------------------------------------------
@@ -476,29 +482,33 @@ def main():
 
     out_api_json = out_dir / 'api-catalog' / 'api-inventory.json'
     out_api_json.parent.mkdir(parents=True, exist_ok=True)
-    out_api_json.write_text(json.dumps(api_inventory, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    # atomic JSON write (read-after-write never exposes a partial file)
+    atomic_write_json(out_api_json, api_inventory, indent=2, ensure_ascii=False)
 
     # --- CSV: API inventory ----------------------------------------------------
+    # Built in memory then written atomically (never partially-written).
+    import io
     out_api_csv = out_dir / 'api-catalog' / 'api-inventory.csv'
-    with out_api_csv.open('w', newline='', encoding='utf-8') as fh:
-        writer = csv.DictWriter(fh, fieldnames=[
-            'id', 'name', 'url', 'description', 'section', 'category',
-            'auth', 'https', 'cors', 'line',
-        ], quoting=csv.QUOTE_MINIMAL, lineterminator='\n')
-        writer.writeheader()
-        for e in api_entries:
-            writer.writerow({
-                'id': e['id'],
-                'name': e['name'],
-                'url': e['url'],
-                'description': e['description'],
-                'section': e['section'],
-                'category': e['category'],
-                'auth': e['auth'] or '',
-                'https': e['https'] or '',
-                'cors': e['cors'] or '',
-                'line': e['line'],
-            })
+    api_csv_buf = io.StringIO()
+    writer = csv.DictWriter(api_csv_buf, fieldnames=[
+        'id', 'name', 'url', 'description', 'section', 'category',
+        'auth', 'https', 'cors', 'line',
+    ], quoting=csv.QUOTE_MINIMAL, lineterminator='\n')
+    writer.writeheader()
+    for e in api_entries:
+        writer.writerow({
+            'id': e['id'],
+            'name': e['name'],
+            'url': e['url'],
+            'description': e['description'],
+            'section': e['section'],
+            'category': e['category'],
+            'auth': e['auth'] or '',
+            'https': e['https'] or '',
+            'cors': e['cors'] or '',
+            'line': e['line'],
+        })
+    atomic_write_text(out_api_csv, api_csv_buf.getvalue())
 
     # --- JSON: MCP inventory ---------------------------------------------------
     mcp_inventory = {
@@ -511,27 +521,28 @@ def main():
     }
     out_mcp_json = out_dir / 'mcp-catalog' / 'mcp-inventory.json'
     out_mcp_json.parent.mkdir(parents=True, exist_ok=True)
-    out_mcp_json.write_text(json.dumps(mcp_inventory, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    atomic_write_json(out_mcp_json, mcp_inventory, indent=2, ensure_ascii=False)
 
     # --- CSV: MCP inventory ----------------------------------------------------
     out_mcp_csv = out_dir / 'mcp-catalog' / 'mcp-inventory.csv'
-    with out_mcp_csv.open('w', newline='', encoding='utf-8') as fh:
-        writer = csv.DictWriter(fh, fieldnames=[
-            'id', 'name', 'url', 'description', 'auth', 'transport', 'install', 'install_urls', 'line',
-        ], quoting=csv.QUOTE_MINIMAL, lineterminator='\n')
-        writer.writeheader()
-        for e in mcp_entries:
-            writer.writerow({
-                'id': e['id'],
-                'name': e['name'],
-                'url': e['url'],
-                'description': e['description'],
-                'auth': e['auth'] or '',
-                'transport': e['transport'] or '',
-                'install': e['install'] or '',
-                'install_urls': ' · '.join(e.get('install_urls', [])),
-                'line': e['line'],
-            })
+    mcp_csv_buf = io.StringIO()
+    writer = csv.DictWriter(mcp_csv_buf, fieldnames=[
+        'id', 'name', 'url', 'description', 'auth', 'transport', 'install', 'install_urls', 'line',
+    ], quoting=csv.QUOTE_MINIMAL, lineterminator='\n')
+    writer.writeheader()
+    for e in mcp_entries:
+        writer.writerow({
+            'id': e['id'],
+            'name': e['name'],
+            'url': e['url'],
+            'description': e['description'],
+            'auth': e['auth'] or '',
+            'transport': e['transport'] or '',
+            'install': e['install'] or '',
+            'install_urls': ' · '.join(e.get('install_urls', [])),
+            'line': e['line'],
+        })
+    atomic_write_text(out_mcp_csv, mcp_csv_buf.getvalue())
 
     # --- verification-status.json ----------------------------------------------
     verification_status = {
@@ -572,7 +583,7 @@ def main():
         },
     }
     out_status_json = out_dir / 'api-catalog' / 'verification-status.json'
-    out_status_json.write_text(json.dumps(verification_status, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    atomic_write_json(out_status_json, verification_status, indent=2, ensure_ascii=False)
 
     print(f"API entries extracted: {len(api_entries)}")
     print(f"  - standard category entries: {len(api_data['standard_entries'])}")
@@ -585,7 +596,7 @@ def main():
     # surface failures instead of silently accepting them.
     out_diag = out_dir / 'api-catalog' / 'parse-diagnostics.json'
     out_diag.parent.mkdir(parents=True, exist_ok=True)
-    out_diag.write_text(json.dumps({
+    atomic_write_json(out_diag, {
         'schema_version': '1.0',
         'source': 'README.md',
         'diagnostics': diagnostics,
@@ -594,7 +605,7 @@ def main():
             'warnings': sum(1 for d in diagnostics if d['kind'] == 'warning'),
             'total': len(diagnostics),
         },
-    }, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    }, indent=2, ensure_ascii=False)
 
     print(f"MCP entries extracted: {len(mcp_entries)}")
     print(f"Wrote: {out_api_json}")

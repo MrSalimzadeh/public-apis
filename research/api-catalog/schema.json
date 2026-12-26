@@ -119,6 +119,7 @@
         "properties": {
           "id": {
             "type": "string",
+            "pattern": "^api-[0-9]{4}-[a-z0-9-]+$",
             "description": "Stable internal ID derived from source order (e.g. api-0001-ipstack)"
           },
           "name": {
@@ -126,7 +127,9 @@
           },
           "url": {
             "type": "string",
-            "format": "uri"
+            "format": "uri",
+            "pattern": "^https?://",
+            "description": "Entry homepage URL (must be http(s))"
           },
           "description": {
             "type": "string"
@@ -177,6 +180,7 @@
           },
           "line": {
             "type": "integer",
+            "minimum": 1,
             "description": "1-indexed line number in README.md"
           },
           "auth_raw": {
@@ -203,8 +207,17 @@
               "standard",
               "apilayer"
             ]
+          },
+          "call_this_api_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uri",
+            "description": "APILayer rows: the Call-this-API link target (null for standard rows)"
           }
-        }
+        },
+        "additionalProperties": false
       }
     },
     "duplicate_names": {

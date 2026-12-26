@@ -17,6 +17,13 @@ Each file contains:
 import json
 import re
 from pathlib import Path
+
+try:
+    from atomic_write import atomic_write_text
+except ImportError:
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from atomic_write import atomic_write_text
 from collections import Counter
 
 INVENTORY = Path('research/api-catalog/api-inventory.json')
@@ -37,6 +44,7 @@ def distribution(entries, key):
 def main():
     inv = json.load(open(INVENTORY))
     entries = inv['entries']
+    verification_date = (inv.get('generated_at') or 'unknown')[:10]
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     by_cat = {}
@@ -48,15 +56,17 @@ def main():
     # APILayer featured report
     apilayer = [e for e in entries if e['section'] == 'APILayer APIs']
     write_report('APILayer APIs', 'APILayer featured (sponsored)', apilayer,
-                 'Featured APILayer-sponsored entries. Separate from the main 51 categories; auth/HTTPS/CORS are not recorded in this section.')
+                 'Featured APILayer-sponsored entries. Separate from the main 51 categories; auth/HTTPS/CORS are not recorded in this section.',
+                 verification_date)
 
     for cat, rows in sorted(by_cat.items()):
         write_report(cat, cat, rows,
-                    f'Main category entry — {len(rows)} rows in README.md (source: public-apis/public-apis, 2026-12-25).')
+                    f'Main category entry — {len(rows)} rows in README.md (source: public-apis/public-apis, {verification_date}).',
+                    verification_date)
 
     print(f"Wrote {len(by_cat) + 1} category reports to {OUT_DIR}")
 
-def write_report(cat_name, title, rows, blurb):
+def write_report(cat_name, title, rows, blurb, verification_date='unknown'):
     auth_lines, total = distribution(rows, 'auth')
     https_lines, _ = distribution(rows, 'https')
     cors_lines, _ = distribution(rows, 'cors')
@@ -68,7 +78,7 @@ def write_report(cat_name, title, rows, blurb):
         f"**Category:** {cat_name}  ",
         f"**Entries:** {len(rows)} (unique: {unique})  ",
         f"**Source:** public-apis/public-apis README.md — `### {cat_name}`  ",
-        f"**Verification date:** 2026-12-25  ",
+        f"**Verification date:** {verification_date}  ",
         f"**Evidence classification:** VERIFIED (structural parse) — NOT independently liveness-verified  ",
         "",
         "## Scope",
@@ -109,7 +119,7 @@ def write_report(cat_name, title, rows, blurb):
         "",
     ]
     out = OUT_DIR / f"{slug(cat_name)}.md"
-    out.write_text('\n'.join(lines), encoding='utf-8')
+    atomic_write_text(out, '\n'.join(lines))
 
 if __name__ == '__main__':
     main()

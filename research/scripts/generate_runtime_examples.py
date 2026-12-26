@@ -17,6 +17,13 @@ Usage:
 import json
 from pathlib import Path
 
+try:
+    from atomic_write import atomic_write_json
+except ImportError:
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from atomic_write import atomic_write_json
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 BUNDLE = REPO_ROOT / 'research' / 'arena-integration' / 'public-apis-runtime-bundle.json'
 OUTPUT = REPO_ROOT / 'research' / 'arena-integration' / 'runtime-bundle-examples.json'
@@ -143,7 +150,7 @@ def main():
         'bundle_checksum_sha256': bundle['bundle_checksum_sha256'],
         'examples': examples,
     }
-    OUTPUT.write_text(json.dumps(out, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    atomic_write_json(OUTPUT, out, indent=2, ensure_ascii=False)
     print(f'examples written: {OUTPUT}')
     present = sum(1 for e in examples if e['record'] is not None)
     absent = sum(1 for e in examples if e['record'] is None)

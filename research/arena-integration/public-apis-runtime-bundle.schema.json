@@ -36,7 +36,7 @@
     "bundle_checksum_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
-      "description": "SHA-256 (hex) of the canonical payload: the bundle with generated_at and bundle_checksum_sha256 removed, serialized as JSON with recursively sorted keys, no whitespace, UTF-8, array order preserved (source order)."
+      "description": "SHA-256 (hex) of the canonical payload: the bundle with generated_at, bundle_checksum_sha256 and the mutable source.ref removed, serialized as JSON with recursively sorted keys, no whitespace, UTF-8, array order preserved (source order)."
     },
     "entry_count": {
       "type": "integer",

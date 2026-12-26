@@ -62,6 +62,13 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    from atomic_write import atomic_write_text
+except ImportError:
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from atomic_write import atomic_write_text
 from urllib.parse import urlsplit, urlunsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -1095,7 +1102,7 @@ def main():
     if args.format == 'human':
         text = _human_report(result)
         if args.output:
-            Path(args.output).write_text(text, encoding='utf-8')
+            atomic_write_text(args.output, text)
         else:
             print(text)
     else:
@@ -1118,7 +1125,7 @@ def main():
         else:
             text = json.dumps(result, indent=2, ensure_ascii=False, sort_keys=False)
         if args.output:
-            Path(args.output).write_text(text + '\n', encoding='utf-8')
+            atomic_write_text(args.output, text + '\n')
         else:
             print(text)
     return 0

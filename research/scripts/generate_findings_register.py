@@ -27,6 +27,13 @@ import json
 import sys
 from pathlib import Path
 
+try:
+    from atomic_write import atomic_write_json
+except ImportError:
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from atomic_write import atomic_write_json
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 BUNDLE = REPO_ROOT / 'research' / 'arena-integration' / 'public-apis-runtime-bundle.json'
 HISTORICAL_REGISTER = REPO_ROOT / 'research' / 'mission-4' / 'findings-register.json'
@@ -172,7 +179,7 @@ def main():
 
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(register, indent=2, ensure_ascii=False, sort_keys=False) + '\n', encoding='utf-8')
+    atomic_write_json(out, register, indent=2, ensure_ascii=False)
     print(f'register written: {out}')
     print(f'  findings: {register["summary"]["total_findings"]} '
           f'({register["summary"]["total_findings"] - 7} analyzer-derived + 7 mission-level)')
