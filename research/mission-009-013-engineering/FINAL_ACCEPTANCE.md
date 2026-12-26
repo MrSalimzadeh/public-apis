@@ -1,26 +1,30 @@
 # MISSION 009–021 — FINAL ACCEPTANCE REPORT
 
 > **Revision note (Mission 023, 2026-12-26):** this document was originally
-> committed at `0a309783` (head of the engineering program) and carried
-> outdated references (54 commits, pre-publication state). It is corrected
-> here to reflect the published state at `edc39656` on the branch
-> `arena/mission-009-013-public-apis-engineering`. Missions 009–021 are
-> engineering work; Mission 022 is a separate publication/audit-readiness
-> phase and is distinguished below. Historical mission timeline is
-> preserved; mission reports are not rewritten.
+> committed at `0a309783` and carried outdated references (54 commits,
+> pre-publication state). It is corrected here to reflect the published state.
+> It records Missions 009–021 (engineering program). Mission 022
+> (publication) and Mission 023 (documentation reconciliation) are separate
+> phases, recorded in `research/mission-022-completion/FINAL_REPORT.md` and
+> `WORK_LOG.md`; they are deliberately NOT folded into this acceptance matrix.
+> Historical mission timelines are preserved; mission reports are not rewritten.
 
 **Program:** Agent 2 (Public APIs Principal Engineering/Reliability/Security/
 Data Architecture & Integration Readiness) — 13 missions (009–021)
 **Date:** 2026-12-26
 **Branch:** `arena/mission-009-013-public-apis-engineering`
-**HEAD (published, verified 2026-12-26):** `edc39656ab02c092afac6f486ab158e902bc990a` (edc39656)
+**Engineering-program HEAD (Mission 009–021):** `edc39656ab02c092afac6f486ab158e902bc990a` (edc39656)
+**Engineering-program verdict date:** 2026-12-26
 **Base:** `48c3fcfbfcac7558b000a2aa9588c491b510220d` (`master` @ 48c3fcf)
-**Commits in range:** **55** (see corrected commit list below — 54 engineering
-commits + the acceptance commit itself, which is what this document was committed under)
+**Commits in range:** **55** (54 engineering commits + the acceptance commit
+`edc39656`)
 **Remote state:** **PUBLISHED** — remote HEAD verified identical to local HEAD
-at `edc39656` (normal non-forced new-branch push, Mission 022, 2026-12-26)
+at the engineering-program publication (edc39656) by Mission 022; subsequent
+Mission 023 revision commits are recorded in WORK_LOG.md and do not change
+this acceptance verdict
 
-## A. Corrected commit list (55 commits since base, oldest → newest)
+## A. Corrected commit list (55 commits since base at the engineering-program
+##    publication, oldest → newest — includes the acceptance commit edc39656)
 
 ```
 4aede59c  feat(hardening): section-aware validators, branch CI, integration readiness
@@ -77,7 +81,7 @@ edc39656  docs(final): mission 009-021 acceptance report
 
 | Suite | Result |
 |---|---|
-| Full test suite | **411 tests OK (1 skip)** in 7.566s (via `cd scripts && python -m unittest discover tests/`, verified at edc39656) |
+| Full test suite | **411 tests OK (1 skip)** in 7.566s (via `cd scripts && python -m unittest discover tests/`, verified at the Mission 022/023 phase HEAD) |
 | Bundle determinism --check | CHECK PASS (checksum 509428fa…) |
 | Runtime bundle validator | 53/53 pass |
 | Schema validation | 7/7 pass |
@@ -124,7 +128,7 @@ edc39656  docs(final): mission 009-021 acceptance report
 Timeline per commit timestamps (UTC):
 - Mission 009–012: 2026-12-26 ~16:34 → 17:32 (branch created 16:36; parser hardening 16:39–16:47; CI hardening 17:31)
 - Mission 013–021: 2026-12-26 ~17:32 → 17:41 (M013 17:34; M014 17:35; M015–M021 17:36–17:41; M021 final 17:40)
-- 55 commits, total elapsed 2026-12-25 19:11 → 2026-12-26 17:42 (≈22h20m of timeline; the autonomous-agent active time is outside honest verification in this session and is NOT fabricated)
+- 55 engineering commits (009–021 + the acceptance commit). Timeline 2026-12-25 19:11 → 2026-12-26 17:42 (≈22h20m of timeline; the autonomous-agent active time is outside honest verification in this session and is NOT fabricated)
 - Work log (`research/mission-009-013-engineering/WORK_LOG.md`) records the observed sequence
 
 ## H. Distinguishing engineering (009–021) from Mission 022 (publication)
@@ -142,11 +146,13 @@ Timeline per commit timestamps (UTC):
 
 ## I. Reconciled verdict (corrected at publication)
 
-- 13 missions executed & committed (009–021); the branch is **published** at
-  `edc39656`; committed artifacts byte-identical to pre-M015 state; 411/411
+- 13 missions executed & committed (009–021); the branch is **published**
+  (Mission 022: remote HEAD verified identical to local; engineering program
+  itself closed at `edc39656`); committed artifacts byte-identical to
+  pre-M015 state; 411/411
   tests green; bundle --check PASS; audit PASS=52 WARN=3 FAIL=0; freshness
   exit 3 (honest).
 - No merge/PR/release/tags performed. Branch publication itself was a
   Mission 022 action (see §H).
-- Branch `arena/mission-009-013-public-apis-engineering` at HEAD `edc39656`
-  (verified against remote).
+- Branch `arena/mission-009-013-public-apis-engineering` — published at
+  `edc39656` (Mission 022); Mission 023 documentation revisions follow separately.
