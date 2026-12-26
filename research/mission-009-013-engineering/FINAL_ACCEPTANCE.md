@@ -1,17 +1,26 @@
 # MISSION 009–021 — FINAL ACCEPTANCE REPORT
 
+> **Revision note (Mission 023, 2026-12-26):** this document was originally
+> committed at `0a309783` (head of the engineering program) and carried
+> outdated references (54 commits, pre-publication state). It is corrected
+> here to reflect the published state at `edc39656` on the branch
+> `arena/mission-009-013-public-apis-engineering`. Missions 009–021 are
+> engineering work; Mission 022 is a separate publication/audit-readiness
+> phase and is distinguished below. Historical mission timeline is
+> preserved; mission reports are not rewritten.
+
 **Program:** Agent 2 (Public APIs Principal Engineering/Reliability/Security/
 Data Architecture & Integration Readiness) — 13 missions (009–021)
 **Date:** 2026-12-26
 **Branch:** `arena/mission-009-013-public-apis-engineering`
-**HEAD (end of program):** `0a3097836b0b43e7734487f47056e9e6e838eb03` (0a309783)
+**HEAD (published, verified 2026-12-26):** `edc39656ab02c092afac6f486ab158e902bc990a` (edc39656)
 **Base:** `48c3fcfbfcac7558b000a2aa9588c491b510220d` (`master` @ 48c3fcf)
-**Commits in range:** 54 (see commit list below)
-**Remote state:** NOT PUSHED (work lives locally in the authorized /tmp clone;
-no push was performed in this session — the dedicated engineering branch is
-ready for the owner's authorization)
+**Commits in range:** **55** (see corrected commit list below — 54 engineering
+commits + the acceptance commit itself, which is what this document was committed under)
+**Remote state:** **PUBLISHED** — remote HEAD verified identical to local HEAD
+at `edc39656` (normal non-forced new-branch push, Mission 022, 2026-12-26)
 
-## A. Commit list (54 commits since base, oldest → newest)
+## A. Corrected commit list (55 commits since base, oldest → newest)
 
 ```
 4aede59c  feat(hardening): section-aware validators, branch CI, integration readiness
@@ -50,6 +59,7 @@ e484a6a0  docs(mission-014): clean-room reproducibility report
 f6fa509a  docs(mission-020): adversarial testing & security — 68 scenarios
 935b0c16  docs(mission-021): BQP handoff — contract, guide, boundary, matrix
 0a309783  docs(mission-009-013): work log — missions 015-021
+edc39656  docs(final): mission 009-021 acceptance report
 ```
 
 ## B. Changed-file summary (264 files: 256 added, 8 modified)
@@ -63,18 +73,18 @@ f6fa509a  docs(mission-020): adversarial testing & security — 68 scenarios
 
 **Added (256):** 19 mission reports/audits + `scripts/validate/{format,links}.py` §A/B + 14 test files (411 tests) + research scripts (audit_identity_migration, consumer_contract, atomic_write, freshness gate) + M015-M021 deliverables + governance/work-log files.
 
-## C. Test execution summary (this session)
+## C. Test execution summary (as executed)
 
 | Suite | Result |
 |---|---|
-| Full test suite | **411 tests OK (1 skip)** in 8.35s (via `cd scripts && python -m unittest discover tests/`) |
-| Bundle determinism --check | CHECK PASS (checksum 509428fa……) |
+| Full test suite | **411 tests OK (1 skip)** in 7.566s (via `cd scripts && python -m unittest discover tests/`, verified at edc39656) |
+| Bundle determinism --check | CHECK PASS (checksum 509428fa…) |
 | Runtime bundle validator | 53/53 pass |
 | Schema validation | 7/7 pass |
 | Structural audit | PASS=52 WARN=3 FAIL=0 |
 | Freshness gate | exit 3 (STALE — honest, intentional) |
 | Consumer compatibility | 36/36 executed (M013 + M020) |
-| 10 targeted suites re-verified live this session | 8/8 + 8/8 + 7/7 + 36/36 + 24/24 + 23/23 + 82/82 + 15/15 + 20/20(1 skip) + 20/20 |
+| 10 targeted suites re-verified live | 8/8 + 8/8 + 7/7 + 36/36 + 24/24 + 23/23 + 82/82 + 15/15 + 20/20(1 skip) + 20/20 |
 
 ## D. CI reference
 
@@ -82,7 +92,7 @@ f6fa509a  docs(mission-020): adversarial testing & security — 68 scenarios
 - CI runs only on master/push; no live CI run is recorded in this session (per M014 evidence)
 - CI hardening (M012): 4 workflows; 24 static tests (`test_ci_architecture.py`)
 
-## E. Mission-by-mission acceptance matrix
+## E. Mission-by-mission acceptance matrix (engineering — Missions 009–021)
 
 | Mission | Outcome | Final SHA |
 |---|---|---|
@@ -104,7 +114,7 @@ f6fa509a  docs(mission-020): adversarial testing & security — 68 scenarios
 
 1. **Regeneration approval** — committed artifacts are STALE (freshness gate exit 3). Regeneration requires owner approval; the producer must NOT silently regenerate.
 2. **0-visible-consumer posture** — accepted by owner or kept UNKNOWN (no external-consumer certainty would be claimed).
-3. **Release/publish/tag** — explicitly NOT authorized by producer; owner sign-off required.
+3. **Release/publish/tag** — explicitly NOT authorized by producer; owner sign-off required. (Branch publication itself WAS performed in Mission 022 — see §H.)
 4. **BQP-side consumer integration** — Agent 3 + owner decision, NOT producer scope.
 5. **Default-path overwrite hazard** in `extract_catalog.py` (documented, M020 J07 / F03) — owner decision to harden.
 6. **Garbage-byte README input** (rc 1 unhandled) — owner decision to harden or accept.
@@ -114,19 +124,29 @@ f6fa509a  docs(mission-020): adversarial testing & security — 68 scenarios
 Timeline per commit timestamps (UTC):
 - Mission 009–012: 2026-12-26 ~16:34 → 17:32 (branch created 16:36; parser hardening 16:39–16:47; CI hardening 17:31)
 - Mission 013–021: 2026-12-26 ~17:32 → 17:41 (M013 17:34; M014 17:35; M015–M021 17:36–17:41; M021 final 17:40)
-- 54 commits, total elapsed 2026-12-25 19:11 → 2026-12-26 17:41 (≈22h20m of timeline; the autonomous-agent active time is outside honest verification in this session and is NOT fabricated)
+- 55 commits, total elapsed 2026-12-25 19:11 → 2026-12-26 17:42 (≈22h20m of timeline; the autonomous-agent active time is outside honest verification in this session and is NOT fabricated)
 - Work log (`research/mission-009-013-engineering/WORK_LOG.md`) records the observed sequence
 
-## H. Next action for Agent 3
+## H. Distinguishing engineering (009–021) from Mission 022 (publication)
 
-Agent 3 (BQP-side consumer) — discovery-only handoff complete. **Next step for Agent 3**: receive `research/mission-021-bqp-handoff/INTEGRATION_CONTRACT.md` and the 4 sibling files, review the six consumer invariants (versioned contract / API-MCP separation / checksum 509428fa… / provenance / no live execution / honest freshness), and produce a BQP consumer plan that:
-- respects the producer-side contract (no unauthorized fields; no unknown majors; no fabricated execution states);
-- uses the freshness gate honestly (STALE by design — no silent regeneration);
-- does NOT modify the producer repo or the runtime bundle;
-- treats the producer as a read-only source of truth for catalog data.
+- Missions 009–021 are the engineering program: they produced the catalog
+  pipeline, CI/test hardening, contract, handoff documentation, and the
+  acceptance/audit surface. All commits above belong to that program.
+- Mission 022 (branch publication & independent-audit preparation) is a SEPARATE
+  phase: it verified the published branch state, pushed it to the remote
+  (normal non-forced push at `edc39656`), and verified every report's GitHub
+  path. Its evidence is recorded in
+  `research/mission-022-completion/FINAL_REPORT.md` (not back-dated into
+  historical mission reports).
+- Mission 023 (this revision) reconciles documentation drift between the two.
 
-## I. Final verdict
+## I. Reconciled verdict (corrected at publication)
 
-- 13 missions executed & committed; working tree clean; committed artifacts byte-identical to pre-M015 state; 411/411 tests green; bundle --check PASS; audit PASS=52 WARN=3 FAIL=0; freshness exit 3 (honest).
-- No merge/PR/release/tags performed.
-- Branch `arena/mission-009-013-public-apis-engineering` ready at HEAD `0a309783`.
+- 13 missions executed & committed (009–021); the branch is **published** at
+  `edc39656`; committed artifacts byte-identical to pre-M015 state; 411/411
+  tests green; bundle --check PASS; audit PASS=52 WARN=3 FAIL=0; freshness
+  exit 3 (honest).
+- No merge/PR/release/tags performed. Branch publication itself was a
+  Mission 022 action (see §H).
+- Branch `arena/mission-009-013-public-apis-engineering` at HEAD `edc39656`
+  (verified against remote).

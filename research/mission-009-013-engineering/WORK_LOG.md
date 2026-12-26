@@ -91,3 +91,16 @@
 - **Deliverables:** INTEGRATION_CONTRACT.md / CONSUMER_GUIDE.md / SECURITY_BOUNDARY.md / COMPATIBILITY_MATRIX.md / FINAL_REPORT.md
 - **Six invariants** — versioned contract; API/MCP separation; checksum; provenance; no live execution; honest freshness
 - **Committed:** 935b0c16
+
+## Mission 022 — Branch Publication & Audit Preparation (completed & committed 2026-12-26)
+- **Reconciliation:** `/tmp/mssn-009-013` authoritative clone located; branch `arena/mission-009-013-public-apis-engineering` at expected HEAD `edc39656ab02c092afac6f486ab158e902bc990a`; base `48c3fcfbfcac7558b000a2aa9588c491b510220d` is an ancestor of HEAD (verified via `git merge-base --is-ancestor`); 55 commits since base; working tree clean; frozen clone `/home/user/public-apis` untouched (pre-existing dirty state preserved); clean-room clone stale (033bbac3) and kept untouched.
+- **Publication:** remote branch did not exist (verified via `git ls-remote`); normal non-forced push to GitHub succeeded (`[new branch] arena/mission-009-013-public-apis-engineering`); remote HEAD verified identical to local HEAD at `edc39656`.
+- **Report accessibility:** all 20 report paths verified on the remote branch (GitHub Contents API — 200 + matching path).
+- **Verification at HEAD:** 411 tests OK (1 skip), 7.566s; bundle --check PASS; validator 53/53; schema 7/7; audit PASS=52 WARN=3 FAIL=0; freshness gate exit 3 (STALE — honest, not bypassed).
+- **No merge/PR/release/tag.** Branch publication is a Mission 022 action distinct from the Missions 009–021 engineering program.
+- **Note:** commit count and the pre-publication state carried in the older FINAL_ACCEPTANCE.md were corrected in the Mission 023 revision pass (see Mission 022 report).
+
+## Mission 023 — Final Documentation Reconciliation & Audit Trail Correction (completed & committed; this entry)
+- **Documentation drift corrected:** FINAL_ACCEPTANCE.md updated to the published HEAD (`edc39656`), corrected 55-commit count, remote publication status, added the acceptance commit (edc39656) to the commit list, preserved the historical 009–021 timeline, and distinguished Missions 009–021 (engineering) from Mission 022 (publication).
+- **Mission 022 report created:** `research/mission-022-completion/FINAL_REPORT.md` (full evidence: publication, ancestry/commit-count verification, accessibility, reconciliation, commands).
+- Historical reports (M013/M014/M015 etc.) were NOT rewritten to pretend they contained later evidence.
