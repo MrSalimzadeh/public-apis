@@ -21,3 +21,26 @@
 - **Files inspected:** extract_catalog.py, generate_runtime_bundle.py, audit_research_data.py, validate_runtime_bundle.py, mission4_intelligence_analyzer.py, research_branch.yml, validate_links.yml, test_of_push_and_pull.yml, test_of_validate_package.yml, github_pull_request.sh, links.py, format.py, api-inventory.json, mcp-inventory.json, verification-status.json, runtime-bundle.json
 - **Tests executed:** 175 unit + 53 validator + 7 schema + audit PASS=52 WARN=3
 - **Commits:** branch created, no commits yet
+
+## Mission 010 — Parser/Extraction Reliability (completed & committed 3692b971)
+- **Parser correctness (verified fresh):** split_row escaping (inline code spans, backslash escapes, multi-backslash runs, trailing empty-cell drop, leading-pipe drop)
+- **Line numbers absolute (not slice-relative)** — verified via _full_line_number + committed-vs-fresh arithmetic (api-0001 line=4 slice-relative in committed = STALE; fresh parse uses original README line)
+- **Diagnostics & error behavior:** structured diagnostics collected; hard errors exit 2 before writing; fail-fast added in this session (no partial publication)
+- **commits:** ad8f01f5 (line-number conventions + diagnostics), 05bcc3d3 (robust split_row + escape handling + build_ids suffix), 74de0f04 (70-case suite), 3692b971 (clean_field fix + extraction fail-fast + 12 new tests = 82)
+- **Original target ≥ 80: NOW MET (82)** ← shortfall closed (70 → 82)
+- **Committed artifacts remain STALE** (freshness exit 3) — requires owner approval for regeneration (no mass ID migration)
+
+## Mission 011 — Artifact Pipeline / Repro / Integrity (completed & committed 4dd3572e + 3692b971)
+- **Shared atomic-write helper** — atomic_write.py; temp file + rename + fsync; failure cleanup; used by extract_catalog, generate_category_reports, generate_runtime_bundle, generate_findings_register
+- **Deterministic generation** — canonical payload excludes generated_at + source.ref + checksum; single now=datetime.now(timezone.utc) per bundle
+- **Checksum correctness** — `--check` PASS (stored=509428fa...==recomputed); 53/53 validator; schema 7/7; audit FAIL=0
+- **Freshness gate** — verify_inventory_freshness.py (read-only, exit 3 on STALE); committed inventory is STALE (preserved, not regenerated)
+- **Committed artifacts remain STALE** — requires owner approval
+
+## Mission 012 — Testing / Security / CI (completed & committed bf66db16)
+- **375 tests green** (114 new this session; 1 documented skip)
+- **CI hardened** (4 workflows: full-SHA pins + least-privilege + no side-channel gates; research_branch catalog-structure job now copies atomic_write.py)
+- **github_pull_request.sh hardened** (strict mode + pipefail, curl --fail/--max-time/--retry, tempdir + trap, integer PR, anchored regex, non-empty diff, no root writes)
+- **Red-Team A/B/C executed** with real evidence (23 scenario-results recorded in RED_TEAM_REPORT.md)
+- **Mutation testing** — cosmic-ray 8.9.0 (local distributor): atomic_write.py 19/19 (15 killed / 4 survived — survivors: default-arg unused paths + unlink-failure branch); extract_catalog.py partial (232/1150 before session cap; 89 killed / 143 survived) — documented, NOT complete
+- **Deliverables committed** — FINAL_REPORT.md, TEST_TRACEABILITY.md, RED_TEAM_REPORT.md, CI_SECURITY_MATRIX.md
