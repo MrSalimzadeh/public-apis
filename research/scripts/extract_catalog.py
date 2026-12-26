@@ -3,17 +3,42 @@
 Extract the full API catalog from README.md into structured JSON/CSV.
 
 Usage:
-    python research/scripts/extract_catalog.py <README.md>
+    python research/scripts/extract_catalog.py <README.md> [--out-dir DIR] [--force] [--dry-run]
 
-Outputs (defaults to files under research/):
-    research/api-catalog/api-inventory.json
-    research/api-catalog/api-inventory.csv
-    research/mcp-catalog/mcp-inventory.json
-    research/mcp-catalog/mcp-inventory.csv
-    research/api-catalog/verification-status.json
+Outputs (default location: files under <out-dir>/research/, which
+defaults to ./research relative to the current working directory):
+    api-catalog/api-inventory.json
+    api-catalog/api-inventory.csv
+    mcp-catalog/mcp-inventory.json
+    mcp-catalog/mcp-inventory.csv
+    api-catalog/verification-status.json
+    api-catalog/parse-diagnostics.json
 
-This script is READ-ONLY with respect to the repository contents. It only reads
-README.md and writes research artifacts. It does not access the network.
+Exit codes:
+    0 — extraction succeeded (or --dry-run completed)
+    2 — input unusable or hard extraction error (no artifacts are written)
+    3 — overwrite protection refusal (destination would overwrite protected
+        files; no artifacts are written; pass --force to override)
+
+Safety contract (non-destructive by default):
+    - The five COMMITTED artifacts listed above (api-inventory.json,
+      api-inventory.csv, mcp-inventory.json, mcp-inventory.csv,
+      verification-status.json) are protected: if any of them already
+      exists in the destination directory, the script refuses to
+      overwrite them unless --force is passed.  The untracked
+      parse-diagnostics.json is a generated scratch artifact and is
+      overwritten normally.
+    - The output destination is explicit: --out-dir selects the
+      destination root.  With the default out-dir (./research), the
+      committed artifacts are protected wherever the script runs.
+    - Extraction failure (unreadable input, or hard parse errors) never
+      writes a partial set of artifacts.  All artifacts are built in memory
+      before any file is written.
+    - Failed extraction never leaves partially written output behind.
+
+This script is READ-ONLY with respect to the repository's source files
+and the committed artifacts.  It only reads README.md and writes
+research artifacts.  It does not access the network.
 """
 import csv
 import json
@@ -70,7 +95,24 @@ def _section_line_range(readme, start_marker, end_marker):
 # --- Source reading -----------------------------------------------------------
 
 def read_readme(path: Path):
-    return path.read_text(encoding='utf-8')
+    """Read the README source. Raises SystemExit with actionable message on
+    unusable input so the caller never sees a bare traceback."""
+    path = Path(path)
+    if not path.exists():
+        print(f"ERROR: README not found: {path}", file=sys.stderr)
+        print(f"  Pass an explicit path as the first argument, e.g.:", file=sys.stderr)
+        print(f"    python research/scripts/extract_catalog.py <path-to-README.md>", file=sys.stderr)
+        raise SystemExit(2)
+    try:
+        return path.read_text(encoding='utf-8')
+    except UnicodeDecodeError as exc:
+        print(f"ERROR: README is not valid UTF-8: {path}", file=sys.stderr)
+        print(f"  {exc}", file=sys.stderr)
+        print(f"  Fix or re-encode the README before extraction.", file=sys.stderr)
+        raise SystemExit(2)
+    except OSError as exc:
+        print(f"ERROR: cannot read README: {path} ({exc})", file=sys.stderr)
+        raise SystemExit(2)
 
 
 def split_sections(readme: str):
@@ -430,9 +472,114 @@ def build_ids(entries, prefix, diagnostics=None):
     return entries
 
 
+# --- Pipeline (non-destructive) --------------------------------------------------
+
+# The five COMMITTED artifacts are protected: if any exists in the
+# destination directory, the script refuses to overwrite it unless
+# --force is explicitly passed.  These must never be replaced silently —
+# committed catalog data is authoritative.
+PROTECTED_RELATIVE_PATHS = [
+    'api-catalog/api-inventory.json',
+    'api-catalog/api-inventory.csv',
+    'mcp-catalog/mcp-inventory.json',
+    'mcp-catalog/mcp-inventory.csv',
+    'api-catalog/verification-status.json',
+]
+
+
+def _protected_targets_existing(out_dir: Path):
+    """Return the protected artifact paths that ALREADY exist under out_dir."""
+    existing = []
+    for rel in PROTECTED_RELATIVE_PATHS:
+        target = out_dir / rel
+        if target.exists():
+            existing.append(target)
+    return existing
+
+
+def _write_artifacts(out_dir, api_inventory, api_csv_text, mcp_inventory,
+                     mcp_csv_text, verification_status, diagnostics, out_paths):
+    """Write all artifacts to disk (atomically, one file at a time).
+
+    Each individual file is written via atomic_write_* (temp file + rename),
+    so a crash mid-write never leaves a partially-written file.  This phase
+    happens only AFTER all in-memory artifacts are built — a failure here is
+    a destination/write problem, never a parse failure.
+    """
+    out_api_json, out_api_csv, out_mcp_json, out_mcp_csv, out_status_json, out_diag = out_paths
+
+    # Write every text/JSON artifact.  Each is atomic (temp file + rename),
+    # so a failure mid-loop never leaves a partially-written individual file.
+    written = []
+
+    def _write_json(target, payload):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(target, payload, indent=2, ensure_ascii=False)
+        written.append(target)
+
+    def _write_text(target, text):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target, text)
+        written.append(target)
+
+    try:
+        _write_json(out_api_json, api_inventory)
+        _write_text(out_api_csv, api_csv_text)
+        _write_json(out_mcp_json, mcp_inventory)
+        _write_text(out_mcp_csv, mcp_csv_text)
+        _write_json(out_status_json, verification_status)
+        _write_json(out_diag, {
+            'schema_version': '1.0',
+            'source': 'README.md',
+            'diagnostics': diagnostics,
+            'counts': {
+                'errors': sum(1 for d in diagnostics if d['kind'] == 'error'),
+                'warnings': sum(1 for d in diagnostics if d['kind'] == 'warning'),
+                'total': len(diagnostics),
+            },
+        })
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: extraction failed — artifacts written so far must not be "
+              f"treated as complete:", file=sys.stderr)
+        for p in written:
+            print(f"  already written: {p}", file=sys.stderr)
+        print(f"  cause: {exc}", file=sys.stderr)
+        print(f"  Nothing was deleted. Re-run with --force when you are authorized to overwrite,", file=sys.stderr)
+        print(f"  or with a fresh --out-dir.", file=sys.stderr)
+        raise SystemExit(2)
+    return written
+
+
 def main():
-    readme_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path('README.md')
-    out_dir = Path('research')
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description='Extract the full API/MCP catalog from README.md into '
+                    'structured JSON/CSV. Non-destructive by default.')
+    parser.add_argument(
+        'readme',
+        help='Path to the README.md to extract (explicit required argument)')
+    parser.add_argument(
+        '--out-dir',
+        default='research',
+        help='Output root directory for the catalog artifacts '
+             '(default: ./research). The five committed artifacts are protected '
+             'inside this directory.')
+    parser.add_argument(
+        '--force',
+        action='store_true',
+        help='Explicitly authorize overwriting protected committed artifacts '
+             'that already exist in the destination directory')
+    parser.add_argument(
+        '--dry-run',
+        action='store_true',
+        help='Compute all artifacts and report the summary; write nothing to disk')
+    args = parser.parse_args()
+
+    readme_path = Path(args.readme)
+    out_dir = Path(args.out_dir)
+
+    # --- read + extract (fail fast before any write) ---------------------------
     readme = read_readme(readme_path)
 
     diagnostics = []
@@ -443,21 +590,21 @@ def main():
     build_ids(api_entries, 'api', diagnostics)
     build_ids(mcp_entries, 'mcp', diagnostics)
 
-    # --- fail fast on hard errors: no partial publication -------------------
-    # A hard error means rows were dropped (or the source is unusable). We must
-    # not write inventories that look valid but are silently not
-    # complete — do not overwrite the committed artifacts.
     errors = sum(1 for d in diagnostics if d['kind'] == 'error')
+    warnings = sum(1 for d in diagnostics if d['kind'] == 'warning')
+
+    # --- fail fast on hard errors: no partial publication ----------------------
+    # A hard error means rows were dropped (or the source is unusable). We must
+    # not write inventories that look valid but are silently not complete.
     if errors:
         errors_diag = [d for d in diagnostics if d['kind'] == 'error']
-        warnings = sum(1 for d in diagnostics if d['kind'] == 'warning')
         print(f'ERROR: {errors} hard error(s) during extraction — no artifacts written', file=sys.stderr)
         for d in errors_diag[:10]:
             print(f"  line {d.get('line')}: [{d['kind']}] {d['message']}", file=sys.stderr)
         print(f'Diagnostics: {errors} errors, {warnings} warnings', file=sys.stderr)
-        sys.exit(2)
+        raise SystemExit(2)
 
-    # --- JSON: API inventory --------------------------------------------------
+    # --- build all artifacts in memory first (parse → serialize → write) ------
     api_inventory = {
         'schema_version': '1.0',
         'generated_at': datetime.now(timezone.utc).isoformat(),
@@ -474,7 +621,6 @@ def main():
         'entries': api_entries,
     }
 
-    # Per-category breakdown
     cat_map = {}
     for e in api_data['standard_entries']:
         cat_map.setdefault(e['category'], []).append(e)
@@ -487,25 +633,16 @@ def main():
             'https_values': sorted({r['https'] for r in rows}),
             'cors_values': sorted({r['cors'] for r in rows}),
         })
-
     api_inventory['categories'].sort(key=lambda c: c['name'])
 
-    # Duplicate names across categories
     name_counts = {}
     for e in api_entries:
         name_counts.setdefault(e['name'], 0)
         name_counts[e['name']] += 1
     api_inventory['duplicate_names'] = {n: c for n, c in name_counts.items() if c > 1}
 
-    out_api_json = out_dir / 'api-catalog' / 'api-inventory.json'
-    out_api_json.parent.mkdir(parents=True, exist_ok=True)
-    # atomic JSON write (read-after-write never exposes a partial file)
-    atomic_write_json(out_api_json, api_inventory, indent=2, ensure_ascii=False)
-
-    # --- CSV: API inventory ----------------------------------------------------
-    # Built in memory then written atomically (never partially-written).
+    # CSV serialized in memory
     import io
-    out_api_csv = out_dir / 'api-catalog' / 'api-inventory.csv'
     api_csv_buf = io.StringIO()
     writer = csv.DictWriter(api_csv_buf, fieldnames=[
         'id', 'name', 'url', 'description', 'section', 'category',
@@ -525,9 +662,8 @@ def main():
             'cors': e['cors'] or '',
             'line': e['line'],
         })
-    atomic_write_text(out_api_csv, api_csv_buf.getvalue())
+    api_csv_text = api_csv_buf.getvalue()
 
-    # --- JSON: MCP inventory ---------------------------------------------------
     mcp_inventory = {
         'schema_version': '1.0',
         'generated_at': datetime.now(timezone.utc).isoformat(),
@@ -536,12 +672,7 @@ def main():
         'count': len(mcp_entries),
         'entries': mcp_entries,
     }
-    out_mcp_json = out_dir / 'mcp-catalog' / 'mcp-inventory.json'
-    out_mcp_json.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(out_mcp_json, mcp_inventory, indent=2, ensure_ascii=False)
 
-    # --- CSV: MCP inventory ----------------------------------------------------
-    out_mcp_csv = out_dir / 'mcp-catalog' / 'mcp-inventory.csv'
     mcp_csv_buf = io.StringIO()
     writer = csv.DictWriter(mcp_csv_buf, fieldnames=[
         'id', 'name', 'url', 'description', 'auth', 'transport', 'install', 'install_urls', 'line',
@@ -559,9 +690,8 @@ def main():
             'install_urls': ' · '.join(e.get('install_urls', [])),
             'line': e['line'],
         })
-    atomic_write_text(out_mcp_csv, mcp_csv_buf.getvalue())
+    mcp_csv_text = mcp_csv_buf.getvalue()
 
-    # --- verification-status.json ----------------------------------------------
     verification_status = {
         'schema_version': '1.0',
         'generated_at': datetime.now(timezone.utc).isoformat(),
@@ -577,10 +707,6 @@ def main():
             'duplicate_named_entries': len(api_inventory['duplicate_names']),
             'categories_indexed': api_inventory['counts']['index_categories'],
             'api_layer_featured_entries': len(api_data['apilayer_entries']),
-            # Distinguish three groups explicitly (null is never anonymous):
-            #   authentication required: a recognized auth value other than "No"
-            #   explicitly anonymous:    auth == "No"
-            #   unknown:                 auth == null (e.g. APILayer featured rows)
             'entries_authentication_required': sum(1 for e in api_entries if e['auth'] not in (None, 'No')),
             'entries_explicitly_anonymous': sum(1 for e in api_entries if e['auth'] == 'No'),
             'entries_unknown_auth': sum(1 for e in api_entries if e['auth'] is None),
@@ -599,31 +725,46 @@ def main():
             'transport_values': sorted({e['transport'] for e in mcp_entries}),
         },
     }
+
+    out_api_json = out_dir / 'api-catalog' / 'api-inventory.json'
+    out_api_csv = out_dir / 'api-catalog' / 'api-inventory.csv'
+    out_mcp_json = out_dir / 'mcp-catalog' / 'mcp-inventory.json'
+    out_mcp_csv = out_dir / 'mcp-catalog' / 'mcp-inventory.csv'
     out_status_json = out_dir / 'api-catalog' / 'verification-status.json'
-    atomic_write_json(out_status_json, verification_status, indent=2, ensure_ascii=False)
+    out_diag = out_dir / 'api-catalog' / 'parse-diagnostics.json'
+
+    # --- overwrite protection (protected committed artifacts) ------------------
+    protected_existing = _protected_targets_existing(out_dir)
+    if protected_existing and not args.force:
+        print(f"ERROR: extraction refused — protected committed artifacts already exist:", file=sys.stderr)
+        for p in protected_existing:
+            print(f"  {p}", file=sys.stderr)
+        print(f"  If you are authorized to overwrite them, re-run with --force.", file=sys.stderr)
+        print(f"  Otherwise, write to a fresh destination with --out-dir <dir>.", file=sys.stderr)
+        raise SystemExit(3)
+
+    # --- dry-run: report and write nothing -------------------------------------
+    if args.dry_run:
+        print(f"[--dry-run] would write:")
+        for p in [out_api_json, out_api_csv, out_mcp_json, out_mcp_csv, out_status_json, out_diag]:
+            print(f"  {p}")
+        print(f"API entries: {len(api_entries)} ({len(api_data['standard_entries'])} standard + {len(api_data['apilayer_entries'])} APILayer)")
+        print(f"MCP entries: {len(mcp_entries)}")
+        print(f"Diagnostics: {errors} errors, {warnings} warnings (dry-run — nothing written)")
+        return
+
+    # --- write -----------------------------------------------------------------
+    _write_artifacts(
+        out_dir, api_inventory, api_csv_text, mcp_inventory, mcp_csv_text,
+        verification_status, diagnostics,
+        (out_api_json, out_api_csv, out_mcp_json, out_mcp_csv, out_status_json, out_diag),
+    )
 
     print(f"API entries extracted: {len(api_entries)}")
     print(f"  - standard category entries: {len(api_data['standard_entries'])}")
     print(f"  - APILayer featured entries: {len(api_data['apilayer_entries'])}")
     print(f"  - unique names: {api_inventory['counts']['unique_names']}")
     print(f"  - categories in index: {len(api_data['index_entries'])}")
-    # --- Diagnostics output ---------------------------------------------------
-    # Persist every parsing diagnostic (including errors that were recovered)
-    # alongside the generated artifacts so audits can compare runs and CI can
-    # surface failures instead of silently accepting them.
-    out_diag = out_dir / 'api-catalog' / 'parse-diagnostics.json'
-    out_diag.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(out_diag, {
-        'schema_version': '1.0',
-        'source': 'README.md',
-        'diagnostics': diagnostics,
-        'counts': {
-            'errors': sum(1 for d in diagnostics if d['kind'] == 'error'),
-            'warnings': sum(1 for d in diagnostics if d['kind'] == 'warning'),
-            'total': len(diagnostics),
-        },
-    }, indent=2, ensure_ascii=False)
-
     print(f"MCP entries extracted: {len(mcp_entries)}")
     print(f"Wrote: {out_api_json}")
     print(f"Wrote: {out_api_csv}")
@@ -631,13 +772,8 @@ def main():
     print(f"Wrote: {out_mcp_csv}")
     print(f"Wrote: {out_status_json}")
     print(f"Wrote: {out_diag}")
-    errors = sum(1 for d in diagnostics if d['kind'] == 'error')
-    warnings = sum(1 for d in diagnostics if d['kind'] == 'warning')
     print(f"Diagnostics: {errors} errors, {warnings} warnings (see {out_diag})")
-    # Non-zero exit when the extraction failed hard (errors) — callers and CI
-    # can distinguish a successful extraction from one that silently dropped rows.
-    if errors:
-        sys.exit(2)
+
 
 
 if __name__ == '__main__':

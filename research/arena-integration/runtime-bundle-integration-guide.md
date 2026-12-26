@@ -112,7 +112,7 @@ No record in this snapshot is executable. Do not flip a record to executable wit
 
 ## 6. Data update procedure
 
-1. Refresh the source inventories (`research/scripts/extract_catalog.py`) — only on the research repo, never in the Arena repo.
+1. Refresh the source inventories (`research/scripts/extract_catalog.py`) — only on the research repo, never in the Arena repo. **Non-destructive by default (Mission 024):** the five committed artifacts are protected; overwriting them requires an explicit `--force` after owner sign-off — or use `--out-dir /tmp/catalog-extract` for a scratch copy. See `research/scripts/EXTRACTOR_USAGE.md`.
 2. Regenerate the bundle: `python3 research/scripts/generate_runtime_bundle.py`
 3. Re-verify: `python3 research/scripts/validate_runtime_bundle.py` (all checks must pass)
 4. Review the changelog + data normalization report; bump `catalog_version` and `bundle_version` if the contract changed.
