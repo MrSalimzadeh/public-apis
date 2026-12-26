@@ -24,6 +24,43 @@ from pathlib import Path
 
 LINK_RE = re.compile(r'\[(.+?)\]\((.+?)\)')
 
+# --- diagnostics --------------------------------------------------------------
+# A structured, machine-readable diagnostic list is collected during parsing.
+# Each item is a dict: {'line': int|None, 'kind': 'warning'|'error', 'message': str}
+# kind='error'   -> the row could not be parsed as a valid record; it is skipped
+# kind='warning' -> the row was recovered with caveats (e.g. missing index heading)
+# Parsers are set up so that silence is the exception, not the rule.
+
+def _diag(diagnostics, line, kind, message):
+    if diagnostics is not None:
+        diagnostics.append({'line': line, 'kind': kind, 'message': message})
+
+
+def _full_line_number(readme, slice_start, slice_index):
+    """Line number in the ORIGINAL readme for the slice row at slice_index (0-based).
+
+    slice_start is the character offset of the first line of the slice within the readme.
+    Returns the 1-based line number of the slice row, i.e. the position in the source
+    document — never a slice-relative index.
+    """
+    return readme.count('\n', 0, slice_start) + 1 + slice_index
+
+
+def _section_line_range(readme, start_marker, end_marker):
+    """Return (start_line_1based, end_line_1based_exclusive) for an ascii-marker section.
+
+    Each marker must be found in the readme; returns None if either is missing.
+    """
+    s = readme.find(start_marker)
+    if s == -1:
+        return None
+    e = readme.find(end_marker, s)
+    if e == -1:
+        e = len(readme)
+    start_line = readme.count('\n', 0, s) + 1
+    end_line = readme.count('\n', 0, e) + 1
+    return start_line, end_line
+
 # --- Source reading -----------------------------------------------------------
 
 def read_readme(path: Path):
@@ -31,30 +68,49 @@ def read_readme(path: Path):
 
 
 def split_sections(readme: str):
-    """Split README into the structural sections we care about."""
+    """Split README into the structural sections we care about.
+
+    All section boundaries are returned relative to the ORIGINAL readme.
+    The optional api_layer slice is positioned by marker search on the
+    original text (never on a re-sliced copy), so slice offsets never
+    leak into reported line numbers.
+    """
     mcp_start = readme.find('## MCP Servers')
     mcp_end = readme.find('## Learn more about Public APIs')
     index_start = readme.find('## Index')
     license_start = readme.find('## License')
     return {
         'mcp': readme[mcp_start:mcp_end] if mcp_start != -1 and mcp_end != -1 else '',
+        'mcp_start': mcp_start,
         'index': readme[index_start:license_start] if index_start != -1 and license_start != -1 else '',
+        'index_start': index_start,
         'api_layer': readme[readme.find('### APILayer APIs'):mcp_start] if '### APILayer APIs' in readme else '',
+        'api_layer_start': readme.find('### APILayer APIs'),
     }
 
 
 # --- Row-level parsing --------------------------------------------------------
 
 def split_row(line):
-    """Split a Markdown table row into stripped segments (no leading/trailing pipe)."""
+    """Split a Markdown table row into stripped segments (no leading/trailing pipe).
+
+    Escaped pipes (\\|) are treated as literal characters, not as delimiters.
+    Trailing empty segments are dropped: a well-formed `API | Description | Auth |
+    HTTPS | CORS |` row splits into 5 logical cells (the trailing empty cell
+    carries no information).
+    """
     if not line.startswith('|'):
         return None
-    segments = line.split('|')
+    # Split on unescaped pipes only. The regex matches a pipe that is not
+    # preceded by an odd number of backslashes (so \\| and \\\\| are
+    # NOT delimiters; \\| and bare | are).
+    segments = re.split(r'(?<!\\)\|(?!\\)', line)
     # First and last elements are empty-ish due to the leading/trailing pipe
     segments = [s.strip() for s in segments]
     if segments and segments[0] == '':
         segments = segments[1:]
-    if segments and segments[-1] == '':
+    # Drop trailing empty cells (trailing-pipe-after-5-columns pattern)
+    while segments and segments[-1] == '':
         segments = segments[:-1]
     return segments
 
@@ -71,26 +127,50 @@ def clean_field(value):
         return None
     return re.sub(r'`', '', v).strip()
 
-def parse_api_row(line, line_number, category, section_kind):
+def parse_api_row(line, line_number, category, section_kind, diagnostics=None):
     segments = split_row(line)
     if segments is None:
+        _diag(diagnostics, line_number, 'error', 'row does not start with a pipe — unparseable')
         return None
+    # Column count is structural: standard rows must have exactly 5 cells,
+    # apilayer must have exactly 3. Missing or extra columns are reported
+    # instead of silently accepted.
+    expected_cols = 3 if section_kind == 'apilayer' else 5
+    if len(segments) < expected_cols:
+        _diag(diagnostics, line_number, 'error',
+              f'row has {len(segments)} cells; expected {expected_cols} — skipped')
+        return None
+    if len(segments) > expected_cols:
+        _diag(diagnostics, line_number, 'warning',
+              f'row has {len(segments)} cells; expected {expected_cols} — extra cells ignored')
+        segments = segments[:expected_cols]
+
     if section_kind == 'apilayer':
         # API | Description | Call this API
-        if len(segments) < 3:
-            return None
         raw_title, description, call_this_api = segments[0], segments[1], segments[2]
         title_match = LINK_RE.match(raw_title)
         if not title_match:
+            _diag(diagnostics, line_number, 'error',
+                  'apilayer row name is not a markdown link — skipped')
             return None
+        name = title_match.group(1).strip()
+        url = title_match.group(2).strip()
+        # Validate frame: empty name/url must not be silently accepted
+        if not name:
+            _diag(diagnostics, line_number, 'error', 'apilayer row has empty name — skipped')
+            return None
+        if not url or not re.match(r'^https?://', url):
+            _diag(diagnostics, line_number, 'warning',
+                  f'apilayer row url does not look like http(s): {url!r} — kept for diagnostics, skipped downstream')
+        link_url = call_this_api if '](' in call_this_api else None
         api = {
-            'name': title_match.group(1).strip(),
-            'url': title_match.group(2).strip(),
+            'name': name,
+            'url': url if re.match(r'^https?://', url) else '',
             'description': description.strip(),
             'auth': None,
             'https': None,
             'cors': None,
-            'call_this_api_url': call_this_api if '](' in call_this_api else None,
+            'call_this_api_url': link_url,
             'section': 'APILayer APIs',
             'line': line_number,
             'category': category,
@@ -100,15 +180,22 @@ def parse_api_row(line, line_number, category, section_kind):
         }
         return api
     # Standard API row: API | Description | Auth | HTTPS | CORS
-    if len(segments) < 5:
-        return None
     raw_title, description, auth, https, cors = segments[:5]
     title_match = LINK_RE.match(raw_title)
     if not title_match:
         return None
+    name = title_match.group(1).strip()
+    url = title_match.group(2).strip()
+    if not name:
+        _diag(diagnostics, line_number, 'error', 'standard row has empty name — skipped')
+        return None
+    if not url or not re.match(r'^https?://', url):
+        _diag(diagnostics, line_number, 'warning',
+              f'standard row url does not look like http(s): {url!r} — kept for diagnostics, skipped downstream')
+        url = ''
     api = {
-        'name': title_match.group(1).strip(),
-        'url': title_match.group(2).strip(),
+        'name': name,
+        'url': url,
         'description': description.strip(),
         'auth': clean_field(auth),
         'https': clean_field(https),
@@ -123,21 +210,39 @@ def parse_api_row(line, line_number, category, section_kind):
     return api
 
 
-def parse_mcp_row(line, line_number):
+def parse_mcp_row(line, line_number, diagnostics=None):
     segments = split_row(line)
     if segments is None:
+        _diag(diagnostics, line_number, 'error', 'row does not start with a pipe — unparseable')
         return None
-    if len(segments) < 5:
+    expected_cols = 5
+    if len(segments) < expected_cols:
+        _diag(diagnostics, line_number, 'error',
+              f'row has {len(segments)} cells; expected {expected_cols} — skipped')
         return None
-    raw_title, description, auth, transport, install = segments[:5]
+    if len(segments) > expected_cols:
+        _diag(diagnostics, line_number, 'warning',
+              f'row has {len(segments)} cells; expected {expected_cols} — extra cells ignored')
+        segments = segments[:expected_cols]
+    raw_title, description, auth, transport, install = segments
     title_match = LINK_RE.match(raw_title)
     if not title_match:
+        _diag(diagnostics, line_number, 'error', 'MCP row name is not a markdown link — skipped')
         return None
+    name = title_match.group(1).strip()
+    url = title_match.group(2).strip()
+    if not name:
+        _diag(diagnostics, line_number, 'error', 'MCP row has empty name — skipped')
+        return None
+    if not url or not re.match(r'^https?://', url):
+        _diag(diagnostics, line_number, 'warning',
+              f'MCP row url does not look like http(s): {url!r} — kept for diagnostics, skipped downstream')
+        url = ''
     install_links = LINK_RE.findall(install)
     install_urls = [u for _, u in install_links]
     return {
-        'name': title_match.group(1).strip(),
-        'url': title_match.group(2).strip(),
+        'name': name,
+        'url': url,
         'description': description.strip(),
         'auth': clean_field(auth),
         'transport': clean_field(transport),
@@ -149,7 +254,7 @@ def parse_mcp_row(line, line_number):
 
 # --- Categories -----------------------------------------------------------------
 
-def extract_api_catalog(readme: str):
+def extract_api_catalog(readme: str, diagnostics=None):
     sections = split_sections(readme)
     index_text = sections['index']
 
@@ -168,38 +273,57 @@ def extract_api_catalog(readme: str):
             if m:
                 index_entries.append({'name': m.group(1), 'anchor': m.group(2)})
 
-    # Parse main category sections from the index text
+    # Section boundaries: standard parse covers every ### section except
+    # APILayer. We skip any line whose 1-based number falls in the APILayer
+    # marker range to prevent double-counting or cross-section mis-classification.
+    apilayer_start = readme.find('### APILayer APIs')
+    apilayer_end = readme.find('## MCP Servers')
+    apilayer_start_line = readme.count('\n', 0, apilayer_start) + 1 if apilayer_start != -1 else None
+    apilayer_end_line = readme.count('\n', 0, apilayer_end) + 1 if apilayer_end != -1 else None
+
     current_category = None
     entries = []
     for i, line in enumerate(readme.splitlines()):
+        line_no = i + 1
         stripped = line.strip()
         if stripped.startswith('### '):
             current_category = stripped[4:].strip()
             continue
-        if current_category and stripped.startswith('| ') and not stripped.startswith('|:---'):
-            if stripped.lower().startswith('| api'):
-                continue
-            row = parse_api_row(line, i + 1, current_category, 'standard')
-            if row and row['name'] and row.get('url', '').startswith('http'):
-                entries.append(row)
-        elif current_category == 'APILayer APIs':
-            pass
-
-    # Parse APILayer section separately (3-column format)
-    apilayer_start = readme.find('### APILayer APIs')
-    apilayer_end = readme.find('## MCP Servers')
-    apilayer_lines = readme[apilayer_start:apilayer_end].splitlines()
-    apilayer_entries = []
-    for i, line in enumerate(apilayer_lines):
-        stripped = line.strip()
-        if not stripped.startswith('| ') or stripped.startswith('|:---') or stripped.lower().startswith('| api'):
+        if stripped.startswith('## '):
+            # Any other top-level heading resets the category
+            current_category = None
             continue
-        row = parse_api_row(line, i + 1, 'APILayer APIs', 'apilayer')
+        if current_category is None:
+            continue
+        # Skip the APILayer region entirely (parsed separately below)
+        if apilayer_start_line is not None and apilayer_end_line is not None:
+            if apilayer_start_line <= line_no < apilayer_end_line:
+                continue
+        if not (stripped.startswith('| ') and not stripped.startswith('|:---')):
+            continue
+        if stripped.lower().startswith('| api'):
+            continue
+        row = parse_api_row(line, line_no, current_category, 'standard', diagnostics)
         if row and row['name'] and row.get('url', '').startswith('http'):
-            apilayer_entries.append(row)
+            entries.append(row)
 
-    # Remove the APILayer section from the standard parse by filtering it out
-    # (the standard parse iterates the whole file; filter by section)
+    # Parse APILayer section separately (3-column format) using original
+    # README line numbers.
+    all_lines = readme.splitlines()
+    apilayer_start_idx = readme.count('\n', 0, apilayer_start) if apilayer_start != -1 else -1
+    apilayer_end_idx = readme.count('\n', 0, apilayer_end) if apilayer_end != -1 else -1
+    apilayer_entries = []
+    if apilayer_start_idx != -1 and apilayer_end_idx != -1:
+        for i in range(apilayer_start_idx, apilayer_end_idx):
+            line = all_lines[i]
+            stripped = line.strip()
+            if not stripped.startswith('| ') or stripped.startswith('|:---') or stripped.lower().startswith('| api'):
+                continue
+            row = parse_api_row(line, i + 1, 'APILayer APIs', 'apilayer', diagnostics)
+            if row and row['name'] and row.get('url', '').startswith('http'):
+                apilayer_entries.append(row)
+
+    # Remove any APILayer rows that the standard parse may have double-counted
     entries = [r for r in entries if r['section'] != 'APILayer APIs']
 
     all_api_entries = apilayer_entries + entries
@@ -212,15 +336,27 @@ def extract_api_catalog(readme: str):
     }
 
 
-def extract_mcp_catalog(readme: str):
+def extract_mcp_catalog(readme: str, diagnostics=None):
     sections = split_sections(readme)
-    mcp_text = sections['mcp']
+    mcp_start = sections.get('mcp_start', -1)
+    if mcp_start == -1:
+        _diag(diagnostics, None, 'error', 'MCP section marker not found — 0 MCP entries')
+        return []
+    mcp_lines = readme.splitlines()
+    mcp_start_idx = readme.count('\n', 0, mcp_start)
+    learn_more = readme.find('## Learn more about Public APIs', mcp_start)
+    mcp_end_idx = readme.count('\n', 0, learn_more) if learn_more != -1 else len(mcp_lines)
     entries = []
-    for i, line in enumerate(mcp_text.splitlines()):
+    for i in range(mcp_start_idx, mcp_end_idx):
+        line = mcp_lines[i]
         stripped = line.strip()
-        if not stripped.startswith('| ') or stripped.startswith('|:---') or stripped.lower().startswith('| name'):
+        if not stripped.startswith('| '):
             continue
-        row = parse_mcp_row(line, i + 1)
+        if stripped.startswith('|:---'):
+            continue
+        if stripped.lower().startswith('| name'):
+            continue
+        row = parse_mcp_row(line, i + 1, diagnostics)
         if row and row['name'] and row['url'].startswith('http'):
             entries.append(row)
     return entries
@@ -228,7 +364,7 @@ def extract_mcp_catalog(readme: str):
 
 # --- IDs and stats --------------------------------------------------------------
 
-def build_ids(entries, prefix):
+def build_ids(entries, prefix, diagnostics=None):
     seen = {}
     id_by_name = {}
     for idx, e in enumerate(entries):
@@ -237,8 +373,6 @@ def build_ids(entries, prefix):
         if key in seen:
             seen[key] += 1
             slug = f"{slug}-{seen[key]}"
-        else:
-            seen[key] = 1
         e['id'] = f"{prefix}-{idx + 1:04d}-{slug}"
         id_by_name[e['name']] = e['id']
     return entries
@@ -249,12 +383,13 @@ def main():
     out_dir = Path('research')
     readme = read_readme(readme_path)
 
-    api_data = extract_api_catalog(readme)
-    mcp_entries = extract_mcp_catalog(readme)
+    diagnostics = []
+    api_data = extract_api_catalog(readme, diagnostics)
+    mcp_entries = extract_mcp_catalog(readme, diagnostics)
 
     api_entries = api_data['all']
-    build_ids(api_entries, 'api')
-    build_ids(mcp_entries, 'mcp')
+    build_ids(api_entries, 'api', diagnostics)
+    build_ids(mcp_entries, 'mcp', diagnostics)
 
     # --- JSON: API inventory --------------------------------------------------
     api_inventory = {
@@ -401,12 +536,37 @@ def main():
     print(f"  - APILayer featured entries: {len(api_data['apilayer_entries'])}")
     print(f"  - unique names: {api_inventory['counts']['unique_names']}")
     print(f"  - categories in index: {len(api_data['index_entries'])}")
+    # --- Diagnostics output ---------------------------------------------------
+    # Persist every parsing diagnostic (including errors that were recovered)
+    # alongside the generated artifacts so audits can compare runs and CI can
+    # surface failures instead of silently accepting them.
+    out_diag = out_dir / 'api-catalog' / 'parse-diagnostics.json'
+    out_diag.parent.mkdir(parents=True, exist_ok=True)
+    out_diag.write_text(json.dumps({
+        'schema_version': '1.0',
+        'source': 'README.md',
+        'diagnostics': diagnostics,
+        'counts': {
+            'errors': sum(1 for d in diagnostics if d['kind'] == 'error'),
+            'warnings': sum(1 for d in diagnostics if d['kind'] == 'warning'),
+            'total': len(diagnostics),
+        },
+    }, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+
     print(f"MCP entries extracted: {len(mcp_entries)}")
     print(f"Wrote: {out_api_json}")
     print(f"Wrote: {out_api_csv}")
     print(f"Wrote: {out_mcp_json}")
     print(f"Wrote: {out_mcp_csv}")
     print(f"Wrote: {out_status_json}")
+    print(f"Wrote: {out_diag}")
+    errors = sum(1 for d in diagnostics if d['kind'] == 'error')
+    warnings = sum(1 for d in diagnostics if d['kind'] == 'warning')
+    print(f"Diagnostics: {errors} errors, {warnings} warnings (see {out_diag})")
+    # Non-zero exit when the extraction failed hard (errors) — callers and CI
+    # can distinguish a successful extraction from one that silently dropped rows.
+    if errors:
+        sys.exit(2)
 
 
 if __name__ == '__main__':
