@@ -74,6 +74,26 @@ Every publication writes a manifest to the staging directory
 state is updated ATOMICALLY at each phase boundary — the published file is the
 source of truth, the manifest is the record of the transaction.
 
+**Crash-consistent journal (Mission 028).**  Before any original file is
+moved into `.backups/`, the backup is recorded in an independent
+**backup journal** (`.staging-<8 hex>/.journal.json`).  The journal is written
+with the same atomic temp-file + fsync + rename discipline as the manifest and
+is fsynced before any movement begins.  This is the record that survives a
+crash between the original being moved and the manifest being updated — the
+manifest only records backups that were verified (and is only written after
+the backup phase completes).  The journal is read-only evidence, never trusted
+blindly: at recovery time it is **reconciled with the filesystem state** —
+shared entries prefer the manifest's hash; journal-only entries must match the
+hash recorded before the move.
+
+Journal entries record: `rel`, `sha256`, `size`, `state` (`prepared` /
+`verified` / `mismatch` / `restored`), `transaction_id`, `created_at`,
+`updated_at`.  `prepared` means the intent was durably recorded BEFORE the
+original was moved; `verified` means the backup was moved and re-hashed
+successfully; `mismatch` means the backup does NOT match the recorded hash
+(never restored); `restored` means the backup was already placed back in
+place and verified.
+
 ```
 STAGING ──▶ STAGED ──▶ VALIDATED ──▶ BACKED_UP ──▶ PUBLISHING ──▶ COMMITTED
                                         │
@@ -104,22 +124,33 @@ The manifest records: `version`, `pid`, `created_at`, `stage`, `files`,
 `published`, `restored`, `unresolved`, `published_hashes` (commit time),
 `rollback` (`none | success | partial | failed`), `error`, `cleanup_error`.
 
+The manifest is the authoritative record of **verified** backups (written
+after the backup phase completes).  The journal is the durable record of
+**intent** (written before any movement).  A crash between the move and the
+journal verification leaves the journal in `prepared` state while the backup
+is already moved — recovery reconciles intent, backup and destination state by
+hash.
+
 ## Backup retention guarantees
 
 - Pre-existing targets are moved into `<staging>/.backups/<rel>` BEFORE any
-  target is replaced.  Each original is recorded with its SHA-256 hash in the
-  manifest.
+  target is replaced.  Each original is recorded with its SHA-256 hash in
+  the **backup journal** (before the move) and in the **manifest** (after
+  verification succeeds).
 - Every backup is **hash-verified before being moved back** (atomic per-file
   `os.replace`).  A backup that fails verification is never used.
 - The staging directory is **never deleted** while any backup is unresolved
   or uncertain.  An interrupted, crashed or failed publication leaves
-  `<staging>/.backups/` + manifest available.
+  `<staging>/.backups/` + journal + manifest available.
 - Successful publication and verified rollback are the ONLY states in which
   the staging directory is deleted (and cleanup failure is reported, never
   silent).
 - Cleanup failure never hides the original publication error — the original
   error is reported first, then rollback results, then cleanup status.
 - A successful rollback is re-verified (hash match) before deletion.
+- An unverified backup (journal `prepared` / mismatch) is never treated as
+  verified; it is either restored only when its hash matches the recorded
+  journal hash, or reported as unresolved — never deleted.
 
 ## Multi-file publication guarantees — read carefully
 
@@ -180,17 +211,18 @@ Same destination ⇒ single publication at a time:
 ## Stale staging detection and recovery
 
 The publication staging directory is named `.staging-<8 hex chars>` and
-contains a `.manifest.json`. Detection is read-only, automatic on every
-non-dry-run invocation, and never deletes anything on its own.
+contains a `.manifest.json` and (Mission 028) a `.journal.json`. Detection is
+read-only, automatic on every non-dry-run invocation, and never deletes
+anything on its own.
 
 | Classification | Condition | Auto-cleanable? |
 |---|---|---|
-| `active` | Manifest names a live pid | Never |
-| `recovery_required` | Backups preserved (manifest v2, or backups on disk) | Never |
+| `active` | Manifest or journal names a live pid | Never |
+| `recovery_required` | Backups preserved (manifest v2, or journal entries, or backups on disk) | Never |
 | `committed_cleanup_pending` | Publication COMMITTED; staging retained only because cleanup failed/was interrupted | Verify + clean via `--restore-backups` |
 | `verified_recovered_cleanup_pending` | Rollback verified; staging retained only because cleanup failed/was interrupted | Verify + clean via `--restore-backups` |
-| `abandoned` | Pid dead (POSIX) or older than grace period, NO backups | Yes — `--recover-stale-staging` |
-| `ambiguous` | No/unreadable manifest, or age cannot be proven safe | Never |
+| `abandoned` | Pid dead (POSIX) or older than grace period, NO backups (or journal-unreadable) | Yes — `--recover-stale-staging` |
+| `ambiguous` | No/unreadable manifest or journal, or age cannot be proven safe | Never |
 
 ### Recovery procedures
 
@@ -211,8 +243,14 @@ python3 research/scripts/extract_catalog.py --out-dir /tmp/scratch --restore-bac
 ```
 
 For every staging directory this command:
-- Verifies the manifest is a v2 manifest (a version mismatch refuses as ambiguous).
-- Verifies each backup against the recorded SHA-256 BEFORE restoring it.
+- Reconciles the **backup journal** (intent + verification state) with the
+  **manifest** (authoritative verified-backup record) and the filesystem
+  state.  Entries are accepted from either source; shared entries prefer the
+  manifest's hash.  A missing manifest with an intact journal is still
+  recoverable; an unreadable journal AND an unreadable manifest refuse (exit 5).
+- Never deletes backups or staging that could not be verified.  A journal
+  entry whose recorded hash does not match the backup on disk is reported as
+  unresolved — never restored.
 - Restores every recorded original (atomic `os.replace`).
 - Verifies each restored target against the recorded hash.
 - Cleans the staging directory ONLY after everything restored+verified.
@@ -220,6 +258,8 @@ For every staging directory this command:
   against the recorded commit-time hashes, then cleans (never restores backups).
 - For `RECOVERED` staging with cleanup failure: verifies the restored targets,
   then cleans.
+- For active staging (live pid in manifest or journal): refuses — never touches
+  a live process's staging directory.
 - For ambiguous/corrupt/missing state: reports the exact reason, retains the
   staging directory, exit 5.
 
@@ -233,7 +273,7 @@ and never hides errors.  Repeating it is idempotent.
 | Active staging | Wait for the holder. Do NOT delete it. |
 | `RECOVERY_REQUIRED` staging | Run `--restore-backups`.  Inspect `.backups/` if it reports unresolved files. NEVER delete. |
 | `COMMITTED` staging | Verify the published artifacts in the destination. Clean the staging directory manually or via `--restore-backups`. |
-| Ambiguous staging (no manifest) | Inspect manually. If it contains only staged artifacts (recomputable) and re-verify it is safe, remove by hand. |
+| Ambiguous staging (no manifest and no readable journal) | Inspect manually. If it contains only staged artifacts (recomputable) and re-verify it is safe, remove by hand. |
 | `STAGING` staging | Pioneer of an interruption in the earliest stage — no backups, nothing published. Clean via `--recover-stale-staging`. |
 
 ## Failure semantics

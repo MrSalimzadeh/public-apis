@@ -234,7 +234,30 @@ class TestBackupIntegrityRollback(RecoveryTestCase):
         self.assertTrue(staging[0].exists(), 'staging must be preserved')
 
     def test_missing_manifest_refuses(self):
+        """No manifest AND no journal → cannot verify recovery; refuse (exit 5)."""
         self.populate()
+
+        r = run_extractor(self.readme, '--out-dir', self.scratch, '--force',
+                          env_extra={'EXTRACT_CATALOG_SIGINT': 'backed_up:SIGINT'})
+        staging = staging_dirs(self.scratch)
+        self.assertEqual(len(staging), 1)
+        (staging[0] / '.manifest.json').unlink()
+        (staging[0] / '.journal.json').unlink()
+
+        r2 = run_recovery(self.scratch)
+        self.assertEqual(r2.returncode, 5, r2.stderr)
+        self.assertIn('no manifest', r2.stderr)
+        self.assertTrue(staging[0].exists())
+
+    def test_missing_manifest_recovers_via_journal(self):
+        """Manifest lost but journal is intact → recovery proceeds from the journal.
+
+        The journal is an independent, hash-recorded record of the backup
+        operations (written BEFORE any original is moved).  A missing manifest
+        must NOT be treated as proof that backups are unrecoverable.
+        """
+        self.populate()
+        before = hash_tree(self.scratch)
 
         r = run_extractor(self.readme, '--out-dir', self.scratch, '--force',
                           env_extra={'EXTRACT_CATALOG_SIGINT': 'backed_up:SIGINT'})
@@ -243,9 +266,9 @@ class TestBackupIntegrityRollback(RecoveryTestCase):
         (staging[0] / '.manifest.json').unlink()
 
         r2 = run_recovery(self.scratch)
-        self.assertEqual(r2.returncode, 5, r2.stderr)
-        self.assertIn('no manifest', r2.stderr)
-        self.assertTrue(staging[0].exists())
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(hash_tree(self.scratch), before)
+        self.assertEqual(staging_dirs(self.scratch), [])
 
     def test_manifest_file_mismatch_refuses(self):
         """Manifest records a backup that does not exist on disk."""

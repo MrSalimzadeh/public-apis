@@ -558,7 +558,14 @@ def _protected_targets_existing(out_dir: Path):
 LOCK_FILE_NAME = '.extractor-publish.lock'
 STAGING_PREFIX = '.staging-'
 MANIFEST_NAME = '.manifest.json'
+JOURNAL_NAME = '.journal.json'
 DEFAULT_STALE_GRACE_SECONDS = 3600
+JOURNAL_VERSION = 1
+
+# Journal entry states — never reorder or renumber.
+JOURNAL_PREPARED = 'prepared'     # backup intent recorded; not yet moved
+JOURNAL_VERIFIED = 'verified'     # original moved + hash-verified
+JOURNAL_MISMATCH = 'mismatch'     # post-move verification failed
 
 # Mission 027 — explicit transaction states (recorded in the staging manifest).
 # Never reorder or renumber — the manifest format depends on these strings.
@@ -610,12 +617,12 @@ def _failpoint(stage, index=None):
         if not token:
             continue
         name, _, idx = token.partition(':')
-        if name == 'rollback' and idx:
+        if idx:
             try:
                 idx_n = int(idx)
             except ValueError:
                 continue
-            candidates.append(('rollback', idx_n))
+            candidates.append((name, idx_n))
         else:
             candidates.append((name, None))
     for name, idx_n in candidates:
@@ -671,6 +678,292 @@ def _sha256_file(path):
         for chunk in iter(lambda: fh.read(65536), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _fsync_dir(path):
+    """Best-effort fsync of a directory entry (POSIX). Never raises."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _write_journal_atomic(staging, payload, idx=None, signal_index=None):
+    """Atomic write of the backup journal (temp file + fsync + rename + dir fsync).
+
+    Never raises on transient errors beyond the injected failpoints — callers
+    decide how to handle failure.  This is the durable record of backup intent:
+    it must be written BEFORE an original file is moved.
+    """
+    path = staging / JOURNAL_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _failpoint('journal_write')
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=f'.{JOURNAL_NAME}.tmp-', dir=staging)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(json.dumps(payload, indent=2, ensure_ascii=False) + '\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+            # test-only injection points
+            _failpoint('journal_replace')
+            _signal_marker('journal_midwrite', signal_index)
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_journal(staging):
+    """Read the backup journal.  Returns (journal_dict, error_string|None).
+
+    Journal is READ-ONLY evidence. Returns (None, reason) when missing or
+    unreadable — never raises.  Callers must never treat a missing journal as
+    proof that no backups were created.
+    """
+    p = staging / JOURNAL_NAME
+    if not p.exists():
+        return None, 'missing'
+    try:
+        text = p.read_text(encoding='utf-8')
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return None, 'not-an-object'
+        if not isinstance(data.get('entries'), list):
+            return None, 'entries-not-a-list'
+        return data, None
+    except json.JSONDecodeError:
+        return None, 'corrupt-json'
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f'unreadable: {exc}'
+
+
+def _journal_write_entries(staging, entries, signal_index=None):
+    """Atomic write of the full journal payload."""
+    payload = {
+        'version': JOURNAL_VERSION,
+        'transaction_id': staging.name,
+        'staging': staging.name,
+        'pid': os.getpid(),
+        'created_at': datetime.now(timezone.utc).isoformat(),
+        'entries': entries,
+    }
+    _write_journal_atomic(staging, payload, signal_index=signal_index)
+    return payload
+
+
+def _journal_upsert(staging, rel, entry, signal_index=None):
+    """Record (or replace) the backup-intent entry for rel.
+
+    The intent entry is written and durably committed BEFORE the original file
+    is moved.  Idempotent — repeated calls for the same rel update the entry.
+    """
+    journal, err = _read_journal(staging)
+    entries = [e for e in (journal or {}).get('entries', []) if isinstance(e, dict)]
+    # replace existing entry for this rel
+    entries = [e for e in entries if e.get('rel') != rel]
+    entry = dict(entry)
+    entry.setdefault('rel', rel)
+    entry['updated_at'] = datetime.now(timezone.utc).isoformat()
+    entries.append(entry)
+    _journal_write_entries(staging, entries, signal_index=signal_index)
+    return entries
+
+
+def _journal_update(staging, rel, changes, signal_index=None):
+    """Update the entry for rel in the journal. Returns the updated entries."""
+    journal, err = _read_journal(staging)
+    entries = [e for e in (journal or {}).get('entries', []) if isinstance(e, dict)]
+    updated = []
+    for e in entries:
+        if e.get('rel') == rel:
+            e = dict(e)
+            e.update(changes)
+            e['updated_at'] = datetime.now(timezone.utc).isoformat()
+        updated.append(e)
+    if not any(e.get('rel') == rel for e in updated):
+        # entry never existed — create it as intent (defensive)
+        updated.append({'rel': rel, 'state': JOURNAL_PREPARED,
+                        'updated_at': datetime.now(timezone.utc).isoformat(),
+                        **changes} if isinstance(changes, dict) else {'rel': rel, 'state': JOURNAL_PREPARED})
+    _journal_write_entries(staging, updated, signal_index=signal_index)
+    return updated
+
+
+def _journal_verify_and_update(staging, rel, info, signal_index=None):
+    """Verify a moved backup against its recorded hash and update the journal.
+
+    Returns True (verified) or False (corrupt — journal records the mismatch).
+    Never raises on mismatch — callers decide how to report.
+    """
+    backup = staging / '.backups' / rel
+    if not backup.exists():
+        _journal_update(staging, rel, {'state': JOURNAL_MISMATCH, 'verified': False},
+                        signal_index=signal_index)
+        return False
+    try:
+        actual = _sha256_file(backup)
+    except Exception:
+        _journal_update(staging, rel, {'state': JOURNAL_MISMATCH, 'verified': False},
+                        signal_index=signal_index)
+        return False
+    if actual != info.get('hash'):
+        _journal_update(staging, rel, {'state': JOURNAL_MISMATCH, 'verified': False,
+                                       'journal_error': 'backup-hash-mismatch'},
+                        signal_index=signal_index)
+        return False
+    _journal_update(staging, rel, {'state': JOURNAL_VERIFIED, 'verified': True},
+                    signal_index=signal_index)
+    return True
+
+
+def _restore_one_backup(staging, out_dir, rel, info):
+    """Restore / confirm one preserved original.  Pure I/O, never raises.
+
+    Cases (never deletes anything, returns (ok, reason)):
+      - Backup exists and hash-matches recorded hash → the backup is the
+        authoritative copy.  Restore it atomically (replace consumes the
+        backup) and re-verify the target.
+      - Backup missing/mismatched but the target exists and hash-matches
+        → the original was never moved (backup is redundant) — nothing to do.
+      - Backup exists but hash-mismatches and target is missing/modified → corrupt.
+      - Backup missing and target missing/modified → cannot restore.
+
+    Returns (True, None) ONLY when the original is verified in place.
+    """
+    backup = staging / '.backups' / rel
+    target = out_dir / rel
+    recorded = info.get('hash')
+    if not isinstance(recorded, str):
+        return False, 'no recorded hash'
+    backup_hash = None
+    if backup.exists():
+        try:
+            backup_hash = _sha256_file(backup)
+        except Exception:
+            backup_hash = None
+    target_hash = None
+    if target.exists():
+        try:
+            target_hash = _sha256_file(target)
+        except Exception:
+            target_hash = None
+
+    # 1. Original intact and hash-verified → nothing to do.  The backup
+    #    (if any) is redundant and no evidence is lost by leaving it.
+    if target_hash is not None and target_hash == recorded:
+        return True, None
+    # 2. Backup exists and verifies → the backup is the authoritative copy.
+    if backup_hash is not None and backup_hash == recorded:
+        try:
+            os.replace(str(backup), str(target))
+        except OSError as exc:
+            return False, f'restore failed: {exc}'
+        actual = _sha256_file(target) if target.exists() else None
+        if actual == recorded:
+            return True, None
+        return False, 'hash mismatch after restore'
+    if backup_hash is not None:
+        return False, 'backup corrupt (hash mismatch)'
+    if target_hash is not None:
+        return False, 'original missing or modified'
+    return False, 'backup missing and target not verified'
+
+
+def _fsync_and_report(staging, rels):
+    """Best-effort fsync of staging and staging/.backups after backup moves."""
+    _fsync_dir(staging)
+    _fsync_dir(staging / '.backups')
+
+
+def _reconcile_preserve(staging, manifest=None):
+    """Reconcile the journal and manifest into the authoritative preservation map.
+
+    The journal is a durable intent record written BEFORE an original is moved.
+    The manifest is the authoritative record of verified backups written after
+    the transaction's backup phase completes.  On recovery (or stale-staging
+    detection) the union is reconciled: shared entries prefer the manifest's
+    hash (verified at publish time); journal-only entries are accepted when
+    their recorded hash matches the backup file on disk.
+
+    Returns (preserved, info) where preserved is
+      {rel: {'hash': sha, 'size': int|None, 'source': 'manifest'|'journal',
+             'verified': bool|None}}
+    and info reports journal state/consistency.  Never raises.
+    """
+    manifest = manifest if isinstance(manifest, dict) else _read_manifest(staging)
+    info = {'journal_state': 'missing', 'journal_error': None,
+            'journal_entries': 0, 'journal_verified': 0, 'journal_unreadable': False,
+            'conflicts': []}
+    preserved = {}
+
+    # 1. manifest (authoritative verified record)
+    if manifest:
+        for rel, data in (manifest.get('backed_up') or {}).items():
+            if not isinstance(rel, str) or not isinstance(data, dict):
+                continue
+            # Never build paths from unsafe rel values
+            if rel.startswith('/') or '..' in rel.split('/'):
+                info['conflicts'].append((rel, 'unsafe-rel'))
+                continue
+            preserved[rel] = {'hash': data.get('hash'), 'size': data.get('size'),
+                             'source': 'manifest', 'verified': True}
+
+    # 2. journal (supplement for interruptions)
+    journal, journal_err = _read_journal(staging)
+    if journal:
+        info['journal_state'] = 'ok'
+        entries = journal.get('entries', [])
+        info['journal_entries'] = len(entries)
+        successful_transaction = (journal.get('transaction_id') == staging.name)
+        if not successful_transaction:
+            info['conflicts'].append(('*', f'transaction-mismatch: journal={journal.get("transaction_id")!r}'))
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            rel = e.get('rel')
+            if not isinstance(rel, str):
+                continue
+            if rel.startswith('/') or '..' in rel.split('/'):
+                info['conflicts'].append((rel, 'unsafe-rel'))
+                continue
+            hash_ = e.get('sha256') or e.get('hash')
+            if not isinstance(hash_, str):
+                info['conflicts'].append((rel, 'no-hash'))
+                continue
+            state = e.get('state')
+            entry = {'hash': hash_, 'size': e.get('size'),
+                     'source': 'journal',
+                     'verified': (state == JOURNAL_VERIFIED),
+                     'journal_state': state}
+            # Manifest entry wins on hash; journal supplies anything missing
+            if rel in preserved and preserved[rel].get('source') == 'manifest':
+                # manifest hash wins — but verify journal corroborates
+                if preserved[rel]['hash'] != hash_:
+                    info['conflicts'].append((rel, 'sha-mismatch-manifest-vs-journal'))
+                continue
+            if not successful_transaction:
+                # journal belongs to a different transaction — do not trust it
+                info['conflicts'].append((rel, 'wrong-transaction'))
+                continue
+            preserved[rel] = entry
+        # count verified journal entries
+        info['journal_verified'] = sum(1 for e in entries if isinstance(e, dict)
+                                       and e.get('state') == JOURNAL_VERIFIED)
+    elif journal_err:
+        info['journal_state'] = 'unreadable'
+        info['journal_error'] = journal_err
+        info['journal_unreadable'] = True
+
+    return preserved, info
 
 
 def _classify_pid_alive(pid):
@@ -737,8 +1030,26 @@ def _staging_leftover_report(out_dir, grace_seconds=DEFAULT_STALE_GRACE_SECONDS)
         pid = manifest.get('pid') if isinstance(manifest, dict) else None
         stage = manifest.get('stage') if isinstance(manifest, dict) else None
         created_at = manifest.get('created_at') if isinstance(manifest, dict) else None
+        # journal evidence (Mission 028) — reported, never trusted alone
+        journal, journal_err = _read_journal(d)
+        journal_verified = 0
+        journal_state = 'missing'
+        journal_pid = None
+        if journal:
+            journal_state = 'ok'
+            journal_pid = journal.get('pid')
+            journal_verified = sum(1 for e in (journal.get('entries') or [])
+                                   if isinstance(e, dict) and e.get('state') == JOURNAL_VERIFIED)
+        elif journal_err is not None:
+            journal_state = 'unreadable'
+        pid = pid or journal_pid
         unresolved = (manifest or {}).get('unresolved', []) or [] if isinstance(manifest, dict) else []
         backed_up_info = (manifest or {}).get('backed_up', {}) or {} if isinstance(manifest, dict) else {}
+        journal_entries = (journal or {}).get('entries', []) if journal else []
+        journal_has_backups = any(
+            isinstance(e, dict)
+            and e.get('state') in (JOURNAL_PREPARED, JOURNAL_VERIFIED)
+            for e in journal_entries)
 
         classification = 'ambiguous'
         reason = 'no manifest or unreadable manifest — cannot prove the staging directory is abandoned'
@@ -760,12 +1071,14 @@ def _staging_leftover_report(out_dir, grace_seconds=DEFAULT_STALE_GRACE_SECONDS)
                 # retained only because cleanup failed or was interrupted.
                 classification = 'verified_recovered_cleanup_pending'
                 reason = 'rollback verified but staging retained (cleanup failed or interrupted) — safe to clean'
-            elif backed_up_info or has_backups:
+            elif backed_up_info or has_backups or journal_has_backups:
                 # Pre-existing originals are preserved — this is recoverable
                 # evidence and must never be auto-cleaned.
                 classification = 'recovery_required'
                 if unresolved:
                     reason = f'manifest lists {len(unresolved)} unresolved file(s) — backups preserved, manual recovery required'
+                elif journal_has_backups:
+                    reason = f'journal lists {len(journal_entries)} backup intent(s) — manual recovery required'
                 else:
                     reason = f'backups present ({len(backup_files)} file(s)) — manual recovery required'
             elif stage in (STG_STAGING, STG_STAGED, STG_VALIDATED, STG_BACKED_UP, STG_PUBLISHING, STG_ROLLING_BACK):
@@ -846,6 +1159,9 @@ def _staging_leftover_report(out_dir, grace_seconds=DEFAULT_STALE_GRACE_SECONDS)
             'created_at': created_at,
             'unresolved': list(unresolved),
             'version': manifest.get('version') if isinstance(manifest, dict) else None,
+            'journal_state': journal_state,
+            'journal_verified': journal_verified,
+            'journal_pid': journal_pid,
         })
     return leftovers
 
@@ -1115,18 +1431,59 @@ def _publish_artifacts(out_dir, artifact_specs):
         _signal_marker('validated')
 
         # --- backup existing targets (preserve on failure) --------------------
-        for _, target_rel in staged_paths:
-            _failpoint('backup')
+        # Crash consistency: every backup operation is journaled BEFORE the
+        # original file is moved, verified afterward, and the manifest is only
+        # updated after everything is verified.  A crash at ANY boundary leaves
+        # either (a) the original in place (journal says 'prepared'), or
+        # (b) a verified backup (journal says 'verified') — the recovery path
+        # reconciles both with the filesystem.
+        for i, (_, target_rel) in enumerate(staged_paths):
+            _failpoint('backup', i)
             target = out_dir / target_rel
-            if target.exists():
-                backup = staging / '.backups' / target_rel
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                original_hash = _sha256_file(target)
-                original_size = target.stat().st_size
-                shutil.move(str(target), str(backup))
-                manifest['backed_up'][target_rel] = {
-                    'hash': original_hash, 'size': original_size,
-                }
+            if not target.exists():
+                continue
+            backup = staging / '.backups' / target_rel
+            _failpoint('backup_mkdir', i)
+            backup.parent.mkdir(parents=True, exist_ok=True)
+
+            # hash + size of the ORIGINAL (must come from disk)
+            _failpoint('hash_calc', i)
+            original_hash = _sha256_file(target)
+            original_size = target.stat().st_size
+
+            # 1. Journal intent — durably recorded BEFORE any movement
+            _signal_marker('journal_before_write', i)
+            _journal_upsert(staging, target_rel, {
+                'rel': target_rel,
+                'size': original_size,
+                'sha256': original_hash,
+                'state': JOURNAL_PREPARED,
+                'transaction_id': staging.name,
+                'created_at': datetime.now(timezone.utc).isoformat(),
+            }, signal_index=i)
+            _signal_marker('journal_after_write', i)
+
+            # 2. Move the original into the backup location
+            _signal_marker('backup_before_move', i)
+            _failpoint('backup_move', i)
+            shutil.move(str(target), str(backup))
+            _fsync_and_report(staging, None)
+            _signal_marker('backup_after_move', i)
+
+            # 3. Verify the backup against the recorded hash
+            _failpoint('verify', i)
+            journal_ok = _journal_verify_and_update(staging, target_rel, {'hash': original_hash},
+                                                    signal_index=i)
+            if not journal_ok:
+                # Backup moved but verification failed — NEVER present this as
+                # "backed up".  Raise so the failure path retains evidence.
+                raise ValueError(f'backup verification failed for {target_rel}')
+            _signal_marker('journal_after_verify', i)
+
+            # 4. Record verified backup in the manifest (in-memory)
+            manifest['backed_up'][target_rel] = {
+                'hash': original_hash, 'size': original_size,
+            }
         has_any_backed_up = bool(manifest['backed_up'])
         if has_any_backed_up:
             _write_manifest(STG_BACKED_UP)
@@ -1176,37 +1533,35 @@ def _publish_artifacts(out_dir, artifact_specs):
         # --- failure path: restore pre-existing files, retain evidence -------
         manifest['error'] = str(exc)
         manifest['stage'] = STG_ROLLING_BACK
+
+        # Build the authoritative preservation set from the journal (durability)
+        # and the in-memory manifest.  The journal may know about backups that
+        # were verified but never recorded in the manifest (interrupted before
+        # the manifest write) — never lose track of preserved originals.
+        preserved, _ = _reconcile_preserve(staging, manifest=manifest)
         _write_manifest(STG_ROLLING_BACK)
         rollback_errors = []
         restore_idx = 0
 
-        for rel, info in list(manifest['backed_up'].items()):
+        for rel, info in list(preserved.items()):
             restore_idx += 1
-            backup = staging / '.backups' / rel
-            target = out_dir / rel
             try:
                 _failpoint('rollback', restore_idx - 1)
-                if backup.exists():
-                    # Verify backup integrity BEFORE destroying it (atomic
-                    # replace consumes the backup — never move it before it is
-                    # proven to match its recorded hash).
-                    backup_hash = _sha256_file(backup)
-                    if backup_hash != info.get('hash'):
-                        raise ValueError(f'backup corrupt (hash mismatch: {backup_hash[:12]} != {info.get("hash", "")[:12]})')
-                    # Atomic replace — no pre-existing unlink.  If the
-                    # replacement fails, the backup remains on disk.
-                    os.replace(str(backup), str(target))
-                # Verify restored content against the recorded original hash
-                actual = _sha256_file(target) if target.exists() else None
-                if target.exists() and actual == info.get('hash'):
-                    manifest['restored'].append(rel)
-                    manifest['unresolved'] = [r for r in manifest['unresolved'] if r != rel]
-                else:
-                    manifest['unresolved'].append(rel)
-                    rollback_errors.append((rel, 'hash mismatch after restore'))
+                ok, reason = _restore_one_backup(staging, out_dir, rel, info)
             except Exception as rb_exc:
+                ok, reason = False, str(rb_exc)
+            if ok:
+                manifest['restored'].append(rel)
+                manifest['unresolved'] = [r for r in manifest['unresolved'] if r != rel]
+                # Mark the backup consumed — journal records the restore
+                if not (staging / '.backups' / rel).exists():
+                    try:
+                        _journal_update(staging, rel, {'state': 'restored'})
+                    except Exception:
+                        pass
+            else:
                 manifest['unresolved'].append(rel)
-                rollback_errors.append((rel, str(rb_exc)))
+                rollback_errors.append((rel, reason or 'restore failed'))
             # Persist progress after each restore attempt — never hide it
             _write_manifest()
             # Deterministic post-restore interruption hook.
@@ -1279,24 +1634,47 @@ def _recover_backups(out_dir, dry_run=False):
         name = d.name
         cls = leftover['classification']
         manifest = _read_manifest(d)
-        if manifest is None:
-            manual.append((name, 'no manifest or unreadable manifest — cannot verify recovery'))
-            continue
-        version = manifest.get('version')
-        if version != MANIFEST_VERSION:
-            manual.append((name,
-                           f'manifest version {version!r} — backups cannot be verified '
-                           '(missing recorded original hashes); manual recovery required'))
+        journal, journal_err = _read_journal(d)
+
+        # --- Safety: never recover a live process's staging ------------------
+        # Manifest-pid or journal-pid alive → the transaction may be in flight.
+        mrefs = []
+        if isinstance(manifest, dict):
+            mrefs.append(manifest.get('pid'))
+        if isinstance(journal, dict):
+            mrefs.append(journal.get('pid'))
+        live_pid = None
+        for pid in mrefs:
+            if _classify_pid_alive(pid) is True:
+                live_pid = pid
+                break
+        if live_pid is not None:
+            manual.append((name, f'active staging — pid {live_pid} is alive, do NOT touch'))
             continue
 
-        backed_up = manifest.get('backed_up') or {}
-        published_hashes = manifest.get('published_hashes') or {}
+        if journal_err is not None and journal is None and manifest is None:
+            manual.append((name, 'no manifest and no readable journal — cannot verify recovery'))
+            continue
+
+        version = (manifest or {}).get('version')
+        if manifest is not None and version != MANIFEST_VERSION:
+            # Unsupported manifest version — only journal-based evidence is usable.
+            if journal is None:
+                manual.append((name,
+                               f'manifest version {version!r} — no journal evidence; manual recovery required'))
+                continue
+
+        backed_up = (manifest or {}).get('backed_up') or {}
+        published_hashes = (manifest or {}).get('published_hashes') or {}
 
         # State 1: committed publication whose cleanup failed/was interrupted.
         # Staged files are already in place; .backups holds originals that are
         # no longer needed.  Verify the published artifacts hash-match the
-        # recorded commit hashes, then clean.
+        # recorded commit hashes, then clean.  Requires a v2 manifest.
         if cls == 'committed_cleanup_pending':
+            if manifest is None or version != MANIFEST_VERSION:
+                manual.append((name, 'committed staging without a v2 manifest — cannot verify recovery'))
+                continue
             targets_ok = bool(published_hashes)
             for rel, h in published_hashes.items():
                 target = out_dir / rel
@@ -1338,39 +1716,63 @@ def _recover_backups(out_dir, dry_run=False):
             manual.append((name, 'verified-recovery staging retained but targets fail hash verification — manual recovery required'))
             continue
 
-        # State 3: recovery-required / mid-transaction — restore every recorded backup.
-        if not backed_up:
+        # State 3: recovery-required / mid-transaction — restore every recorded
+        # backup.  The preservation set is reconciled across the manifest AND
+        # the backup journal so no verified original is ever lost track of.
+        preserved, reconcile_info = _reconcile_preserve(d, manifest=manifest)
+        if not preserved:
             manual.append((name, 'no backups recorded — nothing to restore (may be safe to clean manually)'))
             continue
         unresolved = []
-        for rel, info in backed_up.items():
+        restore_idx = 0
+        for rel, info in preserved.items():
+            restore_idx += 1
+            if not dry_run:
+                _failpoint('recovery_restore', restore_idx - 1)
+                _signal_marker('recovery_entry', restore_idx - 1)
             backup = d / '.backups' / rel
             target = out_dir / rel
-            if backup.exists():
-                if _sha256_file(backup) != info.get('hash'):
-                    unresolved.append((rel, 'backup corrupt (hash mismatch)'))
+            if dry_run:
+                # Report intent only — dry-run never restores
+                if backup.exists() and _sha256_file(backup) == info.get('hash'):
                     continue
-            else:
-                # Backup already restored (moved to target)?
                 if target.exists() and _sha256_file(target) == info.get('hash'):
                     continue
                 unresolved.append((rel, 'backup missing and target not verified'))
                 continue
-            if dry_run:
-                continue
             try:
-                os.replace(str(backup), str(target))
-                actual = _sha256_file(target) if target.exists() else None
-                if actual != info.get('hash'):
-                    unresolved.append((rel, 'hash mismatch after restore'))
+                ok, reason = _restore_one_backup(d, out_dir, rel, info)
             except Exception as exc:
-                unresolved.append((rel, str(exc)))
+                ok, reason = False, str(exc)
+            if not ok:
+                unresolved.append((rel, reason or 'restore failed'))
+            else:
+                # Only mark 'restored' when the backup was consumed or already
+                # absent — a redundant backup (original intact) must not be
+                # presented as restored.
+                if not (d / '.backups' / rel).exists():
+                    try:
+                        _journal_update(d, rel, {'state': 'restored'})
+                    except Exception:
+                        pass
+            if not dry_run:
+                _signal_marker('recovery_after_restore', restore_idx - 1)
         if unresolved:
             manual.append((name, 'unresolved files: ' + '; '.join(f'{rel} ({r})' for rel, r in unresolved)))
+            # Persist progress — never hide it
+            try:
+                manifest = _read_manifest(d) or {}
+                manifest['unresolved'] = [r for r, _ in unresolved]
+                manifest['stage'] = STG_RECOVERY_REQUIRED
+                atomic_write_json(d / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
+            except Exception:
+                pass
             continue
         if dry_run:
-            plan.append(f'{name}: would restore and clean ({len(backed_up)} backed-up file(s), hash-verified)')
+            plan.append(f'{name}: would restore and clean ({len(preserved)} backed-up file(s), hash-verified)')
             continue
+        _failpoint('recovery_cleanup')
+        _signal_marker('recovery_before_cleanup')
         try:
             shutil.rmtree(d)
             cleaned.append(name)
