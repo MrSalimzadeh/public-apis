@@ -14,14 +14,16 @@ Covers:
   - backup creation failure
   - first publication failure
   - later publication failure (after at least one successful replacement)
-  - rollback failure (restore failure under reported rollback error)
+  - rollback failure (restore failure under reported rollback error;
+    staging + backups retained, never deleted)
   - cleanup failure (reported; never rolled back)
   - existing destination preservation (exact SHA-256 verification)
   - forced and non-forced execution behavior
   - stale staging detection and recovery (cleanable vs. manual)
   - same-destination concurrency (serialization)
   - cross-destination independence
-  - process interruption (SIGINT, timing-dependent but deterministic-ish)
+  - process interruption (deterministic markers — see
+    test_extractor_crash_recovery.py)
 """
 
 import hashlib
@@ -166,17 +168,28 @@ class TestDeterministicFailureInjection(ReliabilityTestCase):
 
     def test_rollback_failure_is_reported_not_crashed(self):
         self.minimal_scratch()
+        before = hash_tree(self.scratch)
         r = run_extractor(self.readme, '--out-dir', self.scratch, '--force',
                           env_extra={'EXTRACT_CATALOG_FAILPOINT': 'publish_later,rollback'})
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn('ROLLBACK FAILED', r.stderr)
         self.assertIn('Manual recovery required', r.stderr)
-        # Nothing published to the destination that should not be there
-        # (the new inventory.json may exist — the rollback failed, leaving a
-        # partially published destination; this is the honest outcome of an
-        # interrupted rollback and MUST be reported, not hidden)
-        # The staging must be cleaned and lock must be released
-        self.assertEqual(staging_dirs(self.scratch), [])
+        # Mission 027 contract: backups are NEVER deleted while restoration is
+        # incomplete.  The staging dir with ALL backups must be retained.
+        dirs = staging_dirs(self.scratch)
+        self.assertEqual(len(dirs), 1, 'staging with backups must be retained — never deleted')
+        backups_root = dirs[0] / '.backups'
+        backups = [p for p in backups_root.rglob('*') if p.is_file()]
+        self.assertEqual(len(backups), 6, f'all six backups must be preserved: {backups}')
+        for rel, h in before.items():
+            # verify every preserved backup matches its original hash
+            backup = dirs[0] / '.backups' / rel
+            self.assertTrue(backup.exists(), f'backup missing: {rel}')
+            self.assertEqual(sha256_file(backup), h, f'backup corrupt: {rel}')
+        # Lock must still be released (a follow-up run must acquire the lock)
+        r2 = run_extractor(self.readme, '--out-dir', self.scratch, '--force',
+                           '--dry-run')
+        self.assertEqual(r2.returncode, 0, r2.stderr)
 
     def test_cleanup_failure_is_non_fatal_and_reported(self):
         r = run_extractor(self.readme, '--out-dir', self.scratch,
@@ -217,6 +230,8 @@ class TestLockConcurrency(ReliabilityTestCase):
             results.append((out, err, p.returncode))
         return results
 
+    @unittest.skipUnless(sys.platform != 'win32',
+                         'POSIX flock locking — not available on Windows')
     def test_same_destination_serialized(self):
         # Deterministic lock contention: hold the lock with a dedicated
         # child process; the test-process publication must be rejected with
@@ -394,49 +409,6 @@ class TestStaleStagingRecovery(ReliabilityTestCase):
         r = run_extractor(self.readme, '--out-dir', self.scratch, '--force')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(d.exists(), 'ambiguous staging must be preserved by a plain run')
-
-
-class TestInterruptionPhysical(ReliabilityTestCase):
-    """Process-interruption robustness (timing-dependent — not a
-    deterministic test; document as a manual experiment)."""
-
-    def test_sigint_during_publication_leaves_destination_safe(self):
-        # Pre-publish a destination
-        r0 = run_extractor(self.readme, '--out-dir', self.scratch, '--force')
-        self.assertEqual(r0.returncode, 0, r0.stderr)
-        before = hash_tree(self.scratch)
-
-        proc = subprocess.Popen(
-            [PYTHON, str(EXTRACTOR), str(self.readme),
-             '--out-dir', str(self.scratch), '--force'],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        # Poll for the staging dir to appear, then SIGINT
-        staging_seen = None
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            found = staging_dirs(self.scratch)
-            if found:
-                staging_seen = found[0]
-                break
-            if proc.poll() is not None:
-                break
-            time.sleep(0.005)
-
-        if staging_seen is not None:
-            proc.send_signal(2)  # SIGINT
-        out, err = proc.communicate(timeout=10)
-        rc = proc.returncode
-        # If the process was killed by SIGINT, rc < 0; otherwise it completed
-        # (rc == 0). Both outcomes must leave the destination with a consistent
-        # artifact set — never a half-written file.
-        for rel, h in before.items():
-            p = self.scratch / rel
-            if p.exists():
-                # A CHANGED file must at least be parseable (no truncation)
-                self.assertTrue(p.stat().st_size > 0, f'{rel} is zeroed out')
-        # The interrupted-staging leftover is non-fatal: the next run proceeds
-        r2 = run_extractor(self.readme, '--out-dir', self.scratch, '--force')
-        self.assertEqual(r2.returncode, 0, r2.stderr)
 
 
 if __name__ == '__main__':

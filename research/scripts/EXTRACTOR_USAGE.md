@@ -1,11 +1,12 @@
 # Extractor Usage — safe, transactional, concurrent, recoverable execution
 
 **Script:** `research/scripts/extract_catalog.py`
-**Contract (Missions 024 + 025 + 026):** protected committed artifacts
-are never overwritten silently; output publication is staged, validated
-and atomically renamed per file; same-destination publications are
-serialized by a cross-process lock; stale staging is detected and handled
-safely; failures never leave partial file content.
+**Contract (Missions 024 + 025 + 026 + 027):** protected committed artifacts
+are never overwritten silently; output publication is staged, validated and
+atomically renamed per file; same-destination publications are serialized by an
+advisory lock; every backup is hash-verified before it is used; backups are
+NEVER deleted while restoration is incomplete or uncertain; stale staging is
+detected and recoverable through explicit, safe, repeatable procedures.
 
 ## Quick reference
 
@@ -19,9 +20,11 @@ python3 research/scripts/extract_catalog.py README.md --dry-run
 # Explicit regeneration of protected committed artifacts (owner sign-off):
 python3 research/scripts/extract_catalog.py README.md --force
 
-# Safe recovery of verified-abandoned staging directories (never deletes
-# active staging, staging with backups, or ambiguous staging):
+# Auto-clean verified-abandoned staging (no backups):
 python3 research/scripts/extract_catalog.py README.md --out-dir /tmp/scratch --recover-stale-staging
+
+# Standalone recovery of backed-up originals (explicit, stand-alone):
+python3 research/scripts/extract_catalog.py --out-dir /tmp/scratch --restore-backups
 ```
 
 ## Execution pipeline — exact ordering
@@ -29,71 +32,130 @@ python3 research/scripts/extract_catalog.py README.md --out-dir /tmp/scratch --r
 ```
 1. Input validation          — missing or non-UTF-8 README → exit 2
 2. Extraction + hard check   — parser errors → exit 2, nothing written
-3. In-memory artifact build   — JSON dicts + strings built before any write
+3. In-memory artifact build  — JSON dicts + strings built before any write
 4. Protected-destination check — existing protected file → exit 3
    (writes only; dry-run is NOT blocked by this gate)
 5. Dry-run                   — reports plan, destination, protection status,
                               stale-staging list; writes NOTHING (no mkdir,
                               no temp files, no lock)
 6. Stale-staging report      — informational note; never fails
-7. Publication lock          — same-destination advisory lock (exit 4 on
-                              contention).  Dry-run never acquires this lock.
-8. Selective recovery        — --recover-stale-staging: clean verified-
-                              abandoned staging with no backups; exit 5 if
-                              anything requires manual recovery
-9. Staged publication        — stage → validate → backup → publish → clean
+7. Publication lock          — same-destination advisory lock (exit 4 on contention).
+                              Dry-run never acquires this lock.
+   (--restore-backups performs the recovery flow instead of publishing.)
+8. Selective recovery        — --recover-stale-staging: clean verified-abandoned
+                              staging with no backups; exit 5 if manual recovery needed
+9. Staged publication        — stage → validate → backup → publish → verify → commit
 ```
 
 ## Input path
 
-- The first positional argument is `<path-to-README.md>` — required, explicit,
-  no default repo assumption. Missing or unreadable input → clean error
-  (exit 2), nothing written.
+- The first positional argument is `<path-to-README.md>` — required for normal
+  publication (explicitly rejected if missing).  Not required for
+  `--restore-backups`, which never reads the README (recovery is driven by the
+  staging manifest).
 - Non-UTF-8 bytes → exit 2, actionable message, nothing written.
-- Input validation failures fail in dry-run mode too (dry-run is never a
-  bypass around invalid input).
+- Input validation failures fail in dry-run mode too.
 
 ## Output destination
 
 - Default: `./research/` (relative to the working directory).
-- `--out-dir <dir>`: explicit destination root; the five protected artifacts
-  + `parse-diagnostics.json` are written under `<dir>/{api-catalog,mcp-catalog}/`.
+- `--out-dir <dir>`: explicit destination root; the six artifacts are written
+  under `<dir>/{api-catalog,mcp-catalog}/`.
 - `--dry-run`: computes artifacts and prints the report. **Writes nothing** —
   no directory creation, no temp files, no staging.
-- The publication lock file `.extractor-publish.lock` is created inside the
-  destination root; it is an informational marker (owner pid + timestamp),
-  never a staging or backup artifact, and is never deleted by the script.
+- The lock file `.extractor-publish.lock` is created inside the destination root;
+  it is an informational marker (owner pid + timestamp), never a staging or
+  backup artifact, and is never deleted by the script.
 
-## Dry-run report
+## Transaction states
 
-Dry-run writes nothing and reports:
-- The destination directory and every planned output path.
-- The protection status: whether any protected files already exist (and an
-  actual run would refuse without `--force`) or none exist.
-- Entry counts, diagnostics (errors/warnings — never suppressed).
-- Any staging directories found (informational; nothing deleted).
+Every publication writes a manifest to the staging directory
+(`.staging-<8 hex>/.manifest.json`) with an explicit transaction state.  The
+state is updated ATOMICALLY at each phase boundary — the published file is the
+source of truth, the manifest is the record of the transaction.
 
-Exit 0 when the report completes; exit 2 if input or extraction is invalid.
-Dry-run is informative, not authorizing — a protected destination still
-refuses on an actual run (exit 3).
+```
+STAGING ──▶ STAGED ──▶ VALIDATED ──▶ BACKED_UP ──▶ PUBLISHING ──▶ COMMITTED
+                                        │
+                                        ├── (publication fails) ──▶ ROLLING_BACK
+                                        │                          │
+                                        │                          ├── verified ──▶ RECOVERED
+                                        │                          │                    │
+                                        │                          │                    └── cleanup → done
+                                        │                          └── incomplete? ──▶ RECOVERY_REQUIRED
+                                        │                                                   │
+                                        │                                                   └── NEVER auto-cleaned
+                                        │
+                               (interruption) → manifest retained with stage + verified evidence
+```
 
-## Protected destinations (never overwritten without `--force`)
+| State | Meaning | Recovery action |
+|---|---|---|
+| `STAGING` / `STAGED` / `VALIDATED` | Files written (incompletely) and validated | Do NOT touch if pid alive. Backups (if any) restore the destination. |
+| `BACKED_UP` | Pre-existing targets moved into `.backups/` | Backups are preserved originals. Restore via `--restore-backups`. |
+| `PUBLISHING` | Replacing targets one by one | Mixed destination (some published, some backed up). Restore via `--restore-backups`. |
+| `COMMITTED` | All targets replaced | Publication succeeded. Verify published hashes, then clean staging. DO NOT restore backups. |
+| `ROLLING_BACK` | Restoring from backups | Interrupted recovery — restore remaining backups via `--restore-backups`. |
+| `RECOVERED` | Rollback verified — all restored files hash-verified | Staging retained only because cleanup failed. Verify targets, then clean. |
+| `RECOVERY_REQUIRED` | Rollback incomplete — one or more backups unresolved | **NEVER auto-clean.** Manual recovery + `--restore-backups`. |
 
-| Protected file | Relative path |
-|---|---|
-| API inventory | `api-catalog/api-inventory.json` |
-| API inventory CSV | `api-catalog/api-inventory.csv` |
-| MCP inventory | `mcp-catalog/mcp-inventory.json` |
-| MCP inventory CSV | `mcp-catalog/mcp-inventory.csv` |
-| Verification status | `api-catalog/verification-status.json` |
+The manifest records: `version`, `pid`, `created_at`, `stage`, `files`,
+`backed_up` (rel → `{hash, size}` — the ORIGINAL SHA-256 at backup time),
+`published`, `restored`, `unresolved`, `published_hashes` (commit time),
+`rollback` (`none | success | partial | failed`), `error`, `cleanup_error`.
 
-The untracked `parse-diagnostics.json` is a generated scratch artifact and
-may be overwritten normally.
+## Backup retention guarantees
 
-**Committed artifacts are authoritative.** The committed inventory is
-deliberately out of sync with the current README (STALE, per Mission
-018/020 — freshness gate exit 3). Do **not** regenerate committed artifacts as a
-side effect of an unrelated run.
+- Pre-existing targets are moved into `<staging>/.backups/<rel>` BEFORE any
+  target is replaced.  Each original is recorded with its SHA-256 hash in the
+  manifest.
+- Every backup is **hash-verified before being moved back** (atomic per-file
+  `os.replace`).  A backup that fails verification is never used.
+- The staging directory is **never deleted** while any backup is unresolved
+  or uncertain.  An interrupted, crashed or failed publication leaves
+  `<staging>/.backups/` + manifest available.
+- Successful publication and verified rollback are the ONLY states in which
+  the staging directory is deleted (and cleanup failure is reported, never
+  silent).
+- Cleanup failure never hides the original publication error — the original
+  error is reported first, then rollback results, then cleanup status.
+- A successful rollback is re-verified (hash match) before deletion.
+
+## Multi-file publication guarantees — read carefully
+
+### What is guaranteed
+
+1. **Per-file atomicity** — every file is written via temp file + rename
+   (`os.replace`); no file is ever observed truncated or partial.
+2. **Stage → validate → publish** — all six artifacts are staged in a
+   uuid-named staging directory, validated (JSON parses, counts/CSVs agree),
+   then renamed into place one by one. Validation failure aborts with
+   nothing published.
+3. **Pre-existing file preservation** — existing targets are moved into
+   `<staging>/.backups/` before the first rename.  A graceful failure after
+   that point restores pre-existing files from the backup (hash-verified).
+   They are never destroyed by a failed run.
+4. **Staged cleanup** — the staging directory is removed only after a
+   committed publication is verified (or a fully verified rollback), and
+   cleanup failures are reported loudly (never silently orphaned).
+5. **No writes outside the destination directory** — the script only ever
+   creates and deletes files under `--out-dir`.
+
+### What is NOT guaranteed
+
+- **Cross-file atomicity** — per-file atomicity only. A hard kill mid-publish
+  can leave earlier files replaced and later files untouched. Staging may
+  also be left behind (with backups).
+- **Rollback is best-effort per file** — restoration is hash-verified, but
+  a hard crash (SIGINT/SIGKILL/power loss) skips the rollback path entirely;
+  pre-existing files remain in the staging backup directory.  Recovery via
+  the documented procedure restores the pre-publication state.
+- **No fsync on the directory entry** — durability across power loss is
+  OS-dependent.
+- **Recovery restores the pre-publication state** — `--restore-backups`
+  restores originals from backups; it does NOT fabricate artifacts.
+
+Never claim atomic publication across all six artifacts.
 
 ## Concurrency — cross-process publication lock
 
@@ -111,85 +173,68 @@ Same destination ⇒ single publication at a time:
 
 **Limitations:**
 - The lock is **advisory** — it cannot stop a process that ignores it.
-  Processes started with mismatched `--out-dir` values are NOT mutually
-  serialized (the lock is per-destination).
-- Windows locking is implemented but not independently verified in this
-  repository's Linux test environment. Treat Windows locking as
-  best-effort.
 - Locking does NOT protect against writers that bypass the script.
-
-## Multi-file publication guarantees \u26a0\ufe0f — read carefully
-
-### What is guaranteed
-
-1. **Per-file atomicity** — every file is written via temp file + rename
-   (`os.replace`); no file is ever observed truncated or partial.
-2. **Stage → validate → publish** — all six artifacts are staged in a
-   uuid-named staging directory, validated (JSON parses, counts/CSVs agree),
-   then renamed into place one by one. Validation failure aborts with
-   nothing published.
-3. **Pre-existing file preservation** — existing targets are moved to
-   `.staging-<uuid>/.backups/` before the first rename. A graceful failure
-   after that point restores pre-existing files from the backup. They are
-   never destroyed by a failed run.
-4. **Staged cleanup** — the staging directory is removed on success and on
-   failure (best-effort). A cleanup failure is reported loudly and the leftover
-   is left in place (never silently orphaned).
-5. **No writes outside the destination directory** — the script only ever
-   creates and deletes files under `--out-dir`.
-
-### What is NOT guaranteed
-
-- **Cross-file atomicity** — per-file atomicity only. A hard kill mid-publish
-  can leave earlier files replaced and later files untouched. Staging may
-  also be left behind.
-- **Rollback is best-effort** — graceful failures restore pre-existing
-  files. A hard crash (SIGINT/SIGKILL/power loss) skips the rollback path
-  entirely; pre-existing files may remain in the staging backup directory.
-  Running the script again over the current state is the reliable path.
-- **No fsync on the directory entry** — durability across power loss is
-  OS-dependent.
-
-Never claim atomic publication across all six artifacts.
+- Windows locking is implemented but not independently verified here (all
+  tests run on Linux). Treat Windows locking as best-effort.
 
 ## Stale staging detection and recovery
 
 The publication staging directory is named `.staging-<8 hex chars>` and
-contains a `.manifest.json` (`pid`, `created_at`, `stage`, `files`).
+contains a `.manifest.json`. Detection is read-only, automatic on every
+non-dry-run invocation, and never deletes anything on its own.
 
-Detection is read-only, automatic on every non-dry-run invocation, and
-never deletes anything on its own. It classifies each `.staging-*`:
-
-| Classification | Condition | Auto-cleanup possible? |
+| Classification | Condition | Auto-cleanable? |
 |---|---|---|
-| **active** | Manifest names a live pid | Never |
-| **abandoned** | Pid is dead (POSIX) OR older than grace period (Windows fallback), no backups | Yes — with `--recover-stale-staging` |
-| **abandoned** | Pid is dead, backups present | **No** — manual recovery required |
-| **ambiguous** | No/unreadable manifest, invalid timestamp, or too recent to prove abandoned (when pid check is unavailable) | Never |
+| `active` | Manifest names a live pid | Never |
+| `recovery_required` | Backups preserved (manifest v2, or backups on disk) | Never |
+| `committed_cleanup_pending` | Publication COMMITTED; staging retained only because cleanup failed/was interrupted | Verify + clean via `--restore-backups` |
+| `verified_recovered_cleanup_pending` | Rollback verified; staging retained only because cleanup failed/was interrupted | Verify + clean via `--restore-backups` |
+| `abandoned` | Pid dead (POSIX) or older than grace period, NO backups | Yes — `--recover-stale-staging` |
+| `ambiguous` | No/unreadable manifest, or age cannot be proven safe | Never |
 
-### Recovery (opt-in)
+### Recovery procedures
+
+#### `--recover-stale-staging` (opt-in, cleans abandoned no-backup staging)
 
 ```bash
 python3 research/scripts/extract_catalog.py README.md --out-dir /tmp/scratch --recover-stale-staging
 ```
 
-Behavior:
-- Verified-abandoned staging dirs **with no backups** are removed (exit 0).
-- Active staging, staging with backups, or ambiguous staging are **never
-  deleted** — they are reported with the reason and exit 5 is returned
-  (nothing is published when manual recovery is required).
-- Repeating the command is idempotent — a clean destination reports nothing
-  to clean and proceeds normally.
-- `--dry-run` + `--recover-stale-staging`: reports classifications and exits 0; nothing is deleted.
+Clean verified-abandoned staging dirs with NO backups.  Active, backup-holding,
+mid-transaction and ambiguous staging are NEVER deleted — they are reported
+with the reason and exit 5 is returned.
+
+#### `--restore-backups` (standalone, explicit recovery of preserved backups)
+
+```bash
+python3 research/scripts/extract_catalog.py --out-dir /tmp/scratch --restore-backups
+```
+
+For every staging directory this command:
+- Verifies the manifest is a v2 manifest (a version mismatch refuses as ambiguous).
+- Verifies each backup against the recorded SHA-256 BEFORE restoring it.
+- Restores every recorded original (atomic `os.replace`).
+- Verifies each restored target against the recorded hash.
+- Cleans the staging directory ONLY after everything restored+verified.
+- For `COMMITTED` staging with cleanup failure: verifies the published files
+  against the recorded commit-time hashes, then cleans (never restores backups).
+- For `RECOVERED` staging with cleanup failure: verifies the restored targets,
+  then cleans.
+- For ambiguous/corrupt/missing state: reports the exact reason, retains the
+  staging directory, exit 5.
+
+The command never publishes anything, never deletes unverifiable evidence,
+and never hides errors.  Repeating it is idempotent.
 
 ### Manual recovery instructions
 
 | Situation | What to do |
 |---|---|
-| Active staging found | Wait for the holder to finish. Do NOT delete it. |
-| Staging with backups | **Do NOT delete the backup directory.** Inspect `.staging-<uuid>/.backups/` — the original pre-existing files live there. Restore them manually by copying each file back to its relative target. The published files (if any) are safe — re-running the extractor replaces them. |
-| Ambiguous staging (no manifest) | Inspect the directory manually. If it contains only staged artifacts (recomputable) and you are confident no valuable data lives there, remove it manually. |
-| Staging leftover reported on next run | Same instructions as above; the next run reports the same staging. |
+| Active staging | Wait for the holder. Do NOT delete it. |
+| `RECOVERY_REQUIRED` staging | Run `--restore-backups`.  Inspect `.backups/` if it reports unresolved files. NEVER delete. |
+| `COMMITTED` staging | Verify the published artifacts in the destination. Clean the staging directory manually or via `--restore-backups`. |
+| Ambiguous staging (no manifest) | Inspect manually. If it contains only staged artifacts (recomputable) and re-verify it is safe, remove by hand. |
+| `STAGING` staging | Pioneer of an interruption in the earliest stage — no backups, nothing published. Clean via `--recover-stale-staging`. |
 
 ## Failure semantics
 
@@ -201,31 +246,36 @@ Behavior:
 | Protected destination exists (no `--force`) | exit 3 | nothing written |
 | Lock contention | exit 4, lock file named | nothing written |
 | Stale staging requires manual recovery (with `--recover-stale-staging`) | exit 5 | nothing published |
-| Staged validation failure | exit 2 | destination unchanged (pre-existing files preserved) |
-| Publication failure (I/O error) | exit 2, pre-existing files preserved | earlier files may be replaced; later untouched |
-| Cleanup failure after success | publication succeeded, exit 0; staging leftover reported | artifacts in place; staging leftover reported |
-| Interruption (SIGINT/SIGKILL) | whatever partial state exists may remain | staging leftover possible; no file is truncated |
+| Staged validation failure | exit 2 | destination unchanged |
+| Publication failure (I/O error) | exit 2; rollback restores pre-existing files (hash-verified); unresolved backups retained | earlier files may be replaced; later untouched |
+| Rollback failure (partial/failed) | exit 2; ROLLBACK FAILED + manual instructions; staging retained with backups | destination mixed; evidence preserved |
+| Cleanup failure after success | publication succeeded, exit 0; staging retained; NOT reported as fully clean | artifacts in place; staging retained |
+| Interruption (SIGINT/SIGKILL) | whatever state exists may remain | per-file atomicity holds; staging retained with backups |
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | success (or `--dry-run` completed; or cleanup failure after a successful publication — reported on stderr) |
+| 0 | success (or `--dry-run` completed; or `--restore-backups` completed; or cleanup failure after a successful publication — reported on stderr) |
 | 2 | input/extraction/validation/publication failure; nothing written or pre-existing files preserved |
 | 3 | overwrite protection refusal (writes only; `--force` to override) |
 | 4 | publication lock unavailable (same-destination contention) |
-| 5 | stale staging requires manual recovery (with `--recover-stale-staging`) |
+| 5 | manual recovery required — `--recover-stale-staging` found unverifiable staging, or `--restore-backups` could not verify every backup |
 
 ## Deterministic failure injection (test-only)
 
-`EXTRACT_CATALOG_FAILPOINT` is a test-only environment variable. When set
-(comma-separated list of stage names), the extractor raises deterministically
-at the named stage — used by the test suite to cover every publication stage
-without timing. Never set it in production.
+`EXTRACT_CATALOG_FAILPOINT` and `EXTRACT_CATALOG_SIGINT` are test-only
+environment variables. **NEVER set them in production.**
 
-Supported stage names (test-only):
-`staging_mkdir`, `stage_write`, `staged_validation`, `backup`,
-`publish_first`, `publish_later`, `rollback`, `cleanup`.
+- `EXTRACT_CATALOG_FAILPOINT`: `staging_mkdir`, `stage_write`,
+  `staged_validation`, `backup`, `publish_first`, `publish_later`,
+  `rollback`, `rollback:<k>` (index-qualified — fails only the k-th rollback
+  attempt), `cleanup`.
+- `EXTRACT_CATALOG_SIGINT`: `<stage>:<signal>[:<index>]` with stage in
+  `created`/`staged`/`validated`/`backed_up`/`publishing`/`publish_first`/
+  `publish_later`/`committed`/`cleanup`/`rollback_after`, signal in
+  `SIGINT`/`SIGTERM`/`SIGKILL`. The signal is delivered to the current
+  process at the named stage — deterministic, no timing.
 
 ## Migration considerations
 
@@ -236,8 +286,10 @@ Supported stage names (test-only):
   the script in a fresh scratch directory; it continues to work with no
   flags. The lock file is created inside the scratch destination and is
   harmless there.
-- New flags `--recover-stale-staging` and the new exit codes (4, 5) are
-  additive and backward-compatible: existing callers that check for `0`/`2`/`3`
-  continue to work. Callers that relied on "default run never leaves
-  staging" should re-check: active staging reported on a non-clean destination
-  is now surfaced.
+- New flags (`--restore-backups`) and new exit codes (4, 5) are additive:
+  existing callers that check for `0`/`2`/`3` continue to work. Callers
+  relying on "default run never leaves staging" should re-check: active
+  staging reported on a non-clean destination is now surfaced.
+- A rollback that completes SUCCESSFULLY no longer deletes the staging
+  directory — leftover staging with backups is classified `recovery_required`
+  and is only cleaned after full verification (`--restore-backups`).

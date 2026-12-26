@@ -4,6 +4,7 @@ Extract the full API catalog from README.md into structured JSON/CSV.
 
 Usage:
     python research/scripts/extract_catalog.py <README.md> [--out-dir DIR] [--force] [--dry-run]
+    python research/scripts/extract_catalog.py --out-dir DIR --restore-backups
 
 Outputs (default location: files under <out-dir>/, which defaults to
 ./research relative to the current working directory):
@@ -21,7 +22,8 @@ Exit codes:
     3 — overwrite protection refusal (destination would overwrite protected
         files; no artifacts are written; pass --force to override)
     4 — publication lock unavailable (another process holds it; shared destination)
-    5 — manual recovery required (--recover-stale-staging found unverifiable staging)
+    5 — manual recovery required (--recover-stale-staging found unverifiable staging
+        or --restore-backups could not verify every backup)
 
 Safety contract (non-destructive by default):
     - Execution pipeline: input validation → in-memory build → (writes)
@@ -42,17 +44,26 @@ Safety contract (non-destructive by default):
     - Publish is bracketed by a same-destination advisory lock (fcntl.flock
       POSIX / msvcrt.locking Windows). Lock release happens on normal
       completion or any exception; the OS releases it automatically on
-      process death.
+      process death.  --restore-backups is bracketed by the same lock.
     - Staged publication: all artifacts are staged to a uuid-named
       staging directory, validated (JSON parses, counts/CSVs consistent),
       then renamed into place one by one (per-file atomic replace).
-      Pre-existing files are preserved via backup/restore on failure.
-    - Stale staging dirs (.staging-*) are DETECTED and REPORTED; only
-      verified-abandoned staging dirs with no backups are ever auto-cleaned
-      (opt-in --recover-stale-staging).  Active staging, staging with
-      backups, and ambiguous staging are never deleted.
+      Pre-existing files are preserved via backup/restore on failure;
+      every preserved backup is hash-verified before it is used and the
+      staging directory is NEVER deleted while restoration is incomplete
+      or uncertain.  Staged staging retains a manifest with the
+      transaction state (STAGING/STAGED/VALIDATED/BACKED_UP/PUBLISHING/
+      COMMITTED/ROLLING_BACK/RECOVERED/RECOVERY_REQUIRED).
+    - --restore-backups is an explicit, standalone recovery command:
+      it restores every recorded backup (SHA-256 verified before and after),
+      cleans the staging directory only after full verification, and
+      never publishes anything. Corrupt, missing or ambiguous staging is
+      preserved and reported (exit 5).
+    - --recover-stale-staging reports + auto-cleans verified-abandoned
+      staging dirs with NO backups.  Active staging, staging with backups,
+      and ambiguous staging are never deleted.
     - Nothing is written outside the destination directory; nothing is
-      deleted.
+      deleted silently.
 
 This script is READ-ONLY with respect to the repository's source files
 and the committed artifacts.  It only reads README.md and writes
@@ -71,6 +82,10 @@ Honest limitations (not claimed):
     - Stale-staging detection is best-effort on platforms without reliable
       pid liveness (Windows): it falls back to manifest-age classification,
       never auto-cleans ambiguous or too-recent staging.
+    - No cross-file atomic transaction: a crash mid-publish can leave a
+      partially-replaced set (per-file atomicity only).  Recovery via the
+      documented procedure restores the pre-publication state — it never
+      fabricates artifacts.
     - Windows locking is implemented but not independently verified in this
       repository's test environment (all tests run on Linux).  Treat Windows
       locking as best-effort.
@@ -82,6 +97,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -544,23 +560,117 @@ STAGING_PREFIX = '.staging-'
 MANIFEST_NAME = '.manifest.json'
 DEFAULT_STALE_GRACE_SECONDS = 3600
 
+# Mission 027 — explicit transaction states (recorded in the staging manifest).
+# Never reorder or renumber — the manifest format depends on these strings.
+STG_STAGING = 'STAGING'               # staging dir created, nothing staged yet
+STG_STAGED = 'STAGED'                 # artifacts staged
+STG_VALIDATED = 'VALIDATED'           # staged artifacts validated
+STG_BACKED_UP = 'BACKED_UP'           # pre-existing targets moved into .backups
+STG_PUBLISHING = 'PUBLISHING'         # replacing targets one by one
+STG_COMMITTED = 'COMMITTED'           # all targets published
+STG_ROLLING_BACK = 'ROLLING_BACK'     # rollback in progress
+STG_RECOVERED = 'RECOVERED'           # rollback verified — staging cleanable
+STG_RECOVERY_REQUIRED = 'RECOVERY_REQUIRED'  # unresolved backups — NEVER auto-clean
+
+# States during which the destination still holds pre-existing originals as
+# backup files — the staging dir is recoverable evidence and MUST NOT be deleted.
+BACKUP_HELD_STATES = {
+    STG_STAGING, STG_STAGED, STG_VALIDATED, STG_BACKED_UP, STG_PUBLISHING,
+    STG_ROLLING_BACK, STG_RECOVERY_REQUIRED,
+}
+
+# Manifest schema version written by this implementation.
+MANIFEST_VERSION = 2
+
 # Test-only deterministic failure injection.  All injection goes through
 # _failpoint, which raises immediately when EXTRACT_CATALOG_FAILPOINT matches
 # a stage name.  In production the environment variable is not set, so these
 # never fire.  Valid stage names: staging_mkdir, stage_write,
 # staged_validation, backup, publish_first, publish_later, cleanup.
-def _failpoint(stage):
+def _failpoint(stage, index=None):
     """Deterministic failure injection (test-only, subprocess-driven).
 
     Raises immediately when EXTRACT_CATALOG_FAILPOINT lists this stage
     (comma-separated).  Tests use this with subprocess env vars — deterministic,
     no timing.  Never set in production.
+
+    Stage names: staging_mkdir, stage_write, staged_validation, backup,
+                publish_first, publish_later, rollback, cleanup.
+
+    Index-qualified form 'rollback:<k>' fires only on the k-th rollback
+    attempt (0-based), letting tests inject a failure into a later restore
+    while earlier restores proceed successfully.
     """
     fp = os.environ.get('EXTRACT_CATALOG_FAILPOINT', '')
-    if fp and stage.strip() in (s.strip() for s in fp.split(',')):
-        if stage == 'staged_validation':
-            raise AssertionError(f'injected failure at {stage}')
-        raise OSError(f'injected failure at {stage}')
+    if not fp:
+        return
+    candidates = []
+    for token in fp.split(','):
+        token = token.strip()
+        if not token:
+            continue
+        name, _, idx = token.partition(':')
+        if name == 'rollback' and idx:
+            try:
+                idx_n = int(idx)
+            except ValueError:
+                continue
+            candidates.append(('rollback', idx_n))
+        else:
+            candidates.append((name, None))
+    for name, idx_n in candidates:
+        if name != stage:
+            continue
+        if idx_n is not None and index != idx_n:
+            continue
+        if name == 'staged_validation':
+            raise AssertionError(f'injected failure at {name}')
+        raise OSError(f'injected failure at {name}')
+
+
+# --- Mission 027: deterministic interruption hook ---------------------------
+# Test-only.  EXTRACT_CATALOG_SIGINT lists comma-separated '<stage>:<signal>'
+# or '<stage>:<signal>:<index>' entries (e.g. 'backed_up:SIGINT',
+# 'publish_first:SIGINT', 'rollback:SIGINT:2' — after the 3rd restore attempt).
+# In production this variable is never set, so no signal is ever delivered.
+
+def _signal_marker(stage, index=None):
+    """Deliver a real OS signal (SIGINT/SIGTERM/SIGKILL) to the current
+    process when EXTRACT_CATALOG_SIGINT names this transaction stage.
+    Deterministic interruption tests interrupt at exact points — no timing."""
+    spec = os.environ.get('EXTRACT_CATALOG_SIGINT', '')
+    if not spec:
+        return
+    for item in spec.split(','):
+        item = item.strip()
+        if not item:
+            continue
+        parts = item.split(':')
+        name = parts[0].strip()
+        sig_name = parts[1].strip().upper() if len(parts) > 1 else 'SIGINT'
+        sig_idx = None
+        if len(parts) > 2:
+            try:
+                sig_idx = int(parts[2])
+            except ValueError:
+                sig_idx = None
+        if name != stage:
+            continue
+        if sig_idx is not None and sig_idx != index:
+            continue
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            return
+        os.kill(os.getpid(), sig)
+
+
+def _sha256_file(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(65536), b''):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _classify_pid_alive(pid):
@@ -584,6 +694,18 @@ def _classify_pid_alive(pid):
         return None
 
 
+def _read_manifest(d):
+    """Read the manifest from a staging directory.  Returns a dict or None."""
+    manifest_path = d / MANIFEST_NAME
+    if not manifest_path.exists():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        return manifest if isinstance(manifest, dict) else None
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return None
+
+
 def _staging_leftover_report(out_dir, grace_seconds=DEFAULT_STALE_GRACE_SECONDS):
     """Classify every `.staging-*` directory directly under out_dir.
 
@@ -591,67 +713,126 @@ def _staging_leftover_report(out_dir, grace_seconds=DEFAULT_STALE_GRACE_SECONDS)
     classification, safe_to_clean flag, reason and manifest evidence.
 
     Classifications:
-      'active'    — manifest names a live pid; do NOT touch.
-      'abandoned' — pid is dead (POSIX) or older than the grace period
-                    (Windows fallback); may be cleanable only if no backups.
-      'ambiguous' — no/unreadable manifest, or age cannot be proven safe.
-                    NEVER cleanable.  Manual review required.
+      'active'               — manifest names a live pid; do NOT touch.
+      'recovery_required'    — backups preserved (v2 manifest with backed_up
+                              entries, or backups present on disk); the staging
+                              dir holds recoverable evidence. NEVER auto-clean.
+      'abandoned'            — pid is dead (POSIX) or older than the grace
+                              period (Windows fallback); may be cleanable only
+                              if no backups.
+      'ambiguous'            — no/unreadable manifest, or age cannot be proven
+                              safe.  NEVER cleanable.  Manual review required.
     """
     now = datetime.now(timezone.utc)
     leftovers = []
     for d in sorted(out_dir.glob(STAGING_PREFIX + '*')):
         if not d.is_dir():
             continue
-        staged_files = sum(1 for p in d.rglob('*') if p.is_file())
-        has_backups = (d / '.backups').exists()
-        manifest_path = d / MANIFEST_NAME
-        manifest = None
-        if manifest_path.exists():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-                manifest = None
+        files_on_disk = [p for p in d.rglob('*') if p.is_file()]
+        staged_files = len(files_on_disk)
+        backups_dir = d / '.backups'
+        backup_files = [p for p in backups_dir.rglob('*') if p.is_file()] if backups_dir.exists() else []
+        has_backups = bool(backup_files)
+        manifest = _read_manifest(d)
         pid = manifest.get('pid') if isinstance(manifest, dict) else None
         stage = manifest.get('stage') if isinstance(manifest, dict) else None
         created_at = manifest.get('created_at') if isinstance(manifest, dict) else None
+        unresolved = (manifest or {}).get('unresolved', []) or [] if isinstance(manifest, dict) else []
+        backed_up_info = (manifest or {}).get('backed_up', {}) or {} if isinstance(manifest, dict) else {}
 
         classification = 'ambiguous'
         reason = 'no manifest or unreadable manifest — cannot prove the staging directory is abandoned'
         safe_to_clean = False
 
-        if isinstance(manifest, dict) and pid is not None:
-            alive = _classify_pid_alive(pid)
-            if alive is True:
-                classification = 'active'
-                reason = f'pid {pid} is alive — do NOT touch'
-            elif alive is False:
-                classification = 'abandoned'
-                reason = f'pid {pid} is dead (stage: {stage or "unknown"})'
-                if has_backups:
-                    reason += ' — backups present; manual recovery required'
+        if isinstance(manifest, dict):
+            if stage in (STG_RECOVERY_REQUIRED,):
+                classification = 'recovery_required'
+                reason = f'manifest stage=RECOVERY_REQUIRED ({len(unresolved)} unresolved file(s)) — backups preserved, manual recovery required'
+            elif stage in (STG_COMMITTED,):
+                # Publication completed; staging retained only because cleanup
+                # failed or was interrupted.  Staged files are gone; backups
+                # hold pre-existing originals that are NO LONGER needed.
+                # Verify published files (hash vs manifest) before cleaning.
+                classification = 'committed_cleanup_pending'
+                reason = 'publication committed but staging retained (cleanup failed or interrupted) — verify published files, then clean'
+            elif stage in (STG_RECOVERED,):
+                # Rollback verified already (all originals restored); staging
+                # retained only because cleanup failed or was interrupted.
+                classification = 'verified_recovered_cleanup_pending'
+                reason = 'rollback verified but staging retained (cleanup failed or interrupted) — safe to clean'
+            elif backed_up_info or has_backups:
+                # Pre-existing originals are preserved — this is recoverable
+                # evidence and must never be auto-cleaned.
+                classification = 'recovery_required'
+                if unresolved:
+                    reason = f'manifest lists {len(unresolved)} unresolved file(s) — backups preserved, manual recovery required'
                 else:
-                    safe_to_clean = True
-            else:
-                # pid liveness unavailable — age-based fallback
-                created = None
-                if created_at:
-                    try:
-                        created = datetime.fromisoformat(created_at)
-                        if created.tzinfo is None:
-                            created = created.replace(tzinfo=timezone.utc)
-                    except (ValueError, TypeError):
-                        created = None
-                if created is not None and (now - created).total_seconds() > grace_seconds:
+                    reason = f'backups present ({len(backup_files)} file(s)) — manual recovery required'
+            elif stage in (STG_STAGING, STG_STAGED, STG_VALIDATED, STG_BACKED_UP, STG_PUBLISHING, STG_ROLLING_BACK):
+                # Mid-transaction staging with no recorded backups: the pid
+                # check decides.
+                alive = _classify_pid_alive(pid)
+                if alive is True:
+                    classification = 'active'
+                    reason = f'pid {pid} is alive — do NOT touch'
+                elif alive is False:
                     classification = 'abandoned'
-                    reason = f'manifest created {created_at} (older than grace period) — pid check unavailable'
-                    if has_backups:
-                        reason += ' — backups present; manual recovery required'
-                    else:
-                        safe_to_clean = True
-                elif created is not None:
-                    reason = 'pid check unavailable and manifest too recent to prove abandoned'
+                    reason = f'pid {pid} is dead (stage: {stage})'
+                    safe_to_clean = True
                 else:
-                    reason = 'manifest timestamp invalid or missing'
+                    # pid liveness unavailable — age-based fallback
+                    created = None
+                    if created_at:
+                        try:
+                            created = datetime.fromisoformat(created_at)
+                            if created.tzinfo is None:
+                                created = created.replace(tzinfo=timezone.utc)
+                        except (ValueError, TypeError):
+                            created = None
+                    if created is not None and (now - created).total_seconds() > grace_seconds:
+                        classification = 'abandoned'
+                        reason = f'manifest created {created_at} (older than grace period) — pid check unavailable'
+                        safe_to_clean = True
+                    elif created is not None:
+                        reason = 'pid check unavailable and manifest too recent to prove abandoned'
+                        classification = 'ambiguous'
+                    else:
+                        reason = 'manifest timestamp invalid or missing'
+                        classification = 'ambiguous'
+            else:
+                # stage is unknown (e.g. version-1 manifest or future value)
+                alive = _classify_pid_alive(pid)
+                if alive is True:
+                    classification = 'active'
+                    reason = f'pid {pid} is alive — do NOT touch'
+                elif alive is False:
+                    classification = 'abandoned'
+                    reason = f'pid {pid} is dead (stage: {stage or "unknown"})'
+                    safe_to_clean = True
+                else:
+                    created = None
+                    if created_at:
+                        try:
+                            created = datetime.fromisoformat(created_at)
+                            if created.tzinfo is None:
+                                created = created.replace(tzinfo=timezone.utc)
+                        except (ValueError, TypeError):
+                            created = None
+                    if created is not None and (now - created).total_seconds() > grace_seconds:
+                        classification = 'abandoned'
+                        reason = f'manifest created {created_at} (older than grace period) — pid check unavailable'
+                        safe_to_clean = True
+                    elif created is not None:
+                        reason = 'pid check unavailable and manifest too recent to prove abandoned'
+                        classification = 'ambiguous'
+                    else:
+                        reason = 'manifest timestamp invalid or missing'
+                        classification = 'ambiguous'
+        else:
+            # No manifest (version-1 handmade cases) — conservative behavior.
+            reason = 'no manifest or unreadable manifest — cannot prove the staging directory is abandoned'
+            classification = 'ambiguous'
+            safe_to_clean = False
 
         leftovers.append({
             'dir': d,
@@ -663,6 +844,8 @@ def _staging_leftover_report(out_dir, grace_seconds=DEFAULT_STALE_GRACE_SECONDS)
             'pid': pid,
             'stage': stage,
             'created_at': created_at,
+            'unresolved': list(unresolved),
+            'version': manifest.get('version') if isinstance(manifest, dict) else None,
         })
     return leftovers
 
@@ -837,55 +1020,80 @@ def _validate_staged(staged_files):
 
 
 def _publish_artifacts(out_dir, artifact_specs):
-    """Publish all artifacts from a staging directory with a rollback path.
+    """Publish artifacts from a staging directory with a verified rollback path.
 
     artifact_specs: list of dicts:
         {'rel': str,            # relative path under out_dir, e.g. 'api-catalog/api-inventory.json'
          'kind': 'json'|'text', # write kind
          'payload': object}     # payload to write
 
-    Strategy (per-file atomic rename in a validated staging directory):
-      1. Create a uuid staging directory under out_dir (same filesystem).
-      2. Write a manifest (pid, created_at, stage, files) into the staging
-         directory — the evidence a stale-staging detector uses.
-      3. Write every artifact into the staging directory (atomic per-file).
-      4. Validate the staged artifacts (JSON parses, counts/CSVs consistent).
-      5. If any existing target exists in out_dir, move it into the staging
-         directory (.backups/) — original files are preserved.
-      6. Rename staged files atomically onto their targets (per-file atomic).
-      7. Clean up staging (backups + staged files + manifest).
-      8. Any failure before the publish loop completes: restore backups (if
-         any) so pre-existing files are preserved, remove staging, exit 2.
-         A failure AFTER all files are published is non-fatal: the artifacts
-         are kept; the leftover staging is reported, not rolled back.
+    Transaction states (recorded in the manifest inside the staging directory):
+        STAGING -> STAGED -> VALIDATED -> BACKED_UP -> PUBLISHING -> COMMITTED
 
-    Guarantees: every published file is fully written and validated before it
-    is renamed into place; no file is ever truncated/partial; pre-existing
-    files are preserved on failure; staging is cleaned up on success and on
-    failure (best-effort — a failed cleanup is reported, never silent).
-    Not guaranteed: a cross-file atomic publication across ALL artifacts in
-    a single operation (per-file atomic replace; a crash mid-publish leaves
-    earlier files replaced and later files untouched).
+    On failure at any point the pre-existing files are restored from the
+    preserved backups (atomic per-file replace + SHA-256 verification of each
+    restored file against the hash recorded at backup time).  Backups are NEVER
+    deleted while restoration is incomplete or uncertain:
+
+      - staging dir + backups are retained until every preserved original is
+        restored AND verified (hash matches the recorded original hash).
+      - any rollback error → staging retained; exit 2 with ROLLBACK FAILED.
+      - cleanup cannot overwrite or hide the original publication error.
+      - a leftover STAGING dir with backups is classified RECOVERY_REQUIRED
+        and must never be auto-cleaned.
+
+    Final state of the destination on success: every target file replaced by
+    the staged content (per-file atomic replace — NO cross-file atomicity).
+    The staging dir is deleted only when the transaction committed, or after a
+    fully verified rollback (all backups restored, all restored files verified).
+
+    SIGINT/SIGKILL mid-transaction leaves staging behind (by design); the
+    manifest + backups make the interrupted state discoverable and the
+    documented recovery procedure (--restore-backups) restores it.
+
+    Guarantees: staged files are fully written and validated before any
+    target is replaced; no file is ever truncated/partial; pre-existing files
+    are preserved on failure; no backup is ever silently deleted; leftover
+    staging is reported loudly, never hidden.
+    Not guaranteed: cross-file atomicity (per-file atomic replace only);
+    durability across power loss (no fsync directory entry).
     """
     staging = out_dir / f'{STAGING_PREFIX}{uuid.uuid4().hex[:8]}'
     created_at = datetime.now(timezone.utc).isoformat()
     manifest = {
-        'version': 1,
+        'version': MANIFEST_VERSION,
         'pid': os.getpid(),
         'created_at': created_at,
-        'stage': 'created',
+        'stage': STG_STAGING,
         'files': [spec['rel'] for spec in artifact_specs],
+        'backed_up': {},      # rel -> {'hash': original sha256, 'size': bytes}
+        'published': [],
+        'restored': [],
+        'unresolved': [],
+        'rollback': 'none',
+        'error': None,
+        'cleanup_error': None,
     }
     staged_paths = []
     published = []
-    backed_up = False
-    last_published = None
+
+    def _write_manifest(stage=None):
+        """Best-effort manifest write — never raises."""
+        try:
+            if not staging.exists():
+                return
+            if stage is not None:
+                manifest['stage'] = stage
+            atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
 
     try:
-        # --- stage --------------------------------------------------------
+        # --- stage ----------------------------------------------------------
         _failpoint('staging_mkdir')
         staging.mkdir(parents=True, exist_ok=False)
-        atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
+        _write_manifest(STG_STAGING)
+        _signal_marker('created')
 
         for spec in artifact_specs:
             _failpoint('stage_write')
@@ -897,100 +1105,279 @@ def _publish_artifacts(out_dir, artifact_specs):
             else:
                 atomic_write_text(staged, spec['payload'])
             staged_paths.append((staged, target_rel))
-        manifest['stage'] = 'staged'
-        atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
+        _write_manifest(STG_STAGED)
+        _signal_marker('staged')
 
-        # --- validate staged -------------------------------------------------
+        # --- validate staged --------------------------------------------------
         _failpoint('staged_validation')
         _validate_staged([sp for sp, _ in staged_paths])
-        manifest['stage'] = 'validated'
-        atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
+        _write_manifest(STG_VALIDATED)
+        _signal_marker('validated')
 
-        # --- backup existing targets (preserve on failure) -------------------
+        # --- backup existing targets (preserve on failure) --------------------
         for _, target_rel in staged_paths:
             _failpoint('backup')
             target = out_dir / target_rel
             if target.exists():
                 backup = staging / '.backups' / target_rel
                 backup.parent.mkdir(parents=True, exist_ok=True)
+                original_hash = _sha256_file(target)
+                original_size = target.stat().st_size
                 shutil.move(str(target), str(backup))
-                backed_up = True
-        if backed_up:
-            manifest['stage'] = 'backed_up'
-            manifest['backed_up'] = True
-            atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
+                manifest['backed_up'][target_rel] = {
+                    'hash': original_hash, 'size': original_size,
+                }
+        has_any_backed_up = bool(manifest['backed_up'])
+        if has_any_backed_up:
+            _write_manifest(STG_BACKED_UP)
+        _signal_marker('backed_up')
 
         # --- publish (atomic per-file) ---------------------------------------
-        manifest['stage'] = 'publishing'
-        atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
+        manifest['published_hashes'] = {}
+        _write_manifest(STG_PUBLISHING)
+        _signal_marker('publishing')
         for i, (staged, target_rel) in enumerate(staged_paths):
             # 'publish_first' fires on the first replace; 'publish_later' on any
-            # subsequent replace (i >= 1) — so at least one replacement succeeds
+            # subsequent replace (i >= 1) — at least one replacement succeeds
             # before a later-stage failure.
             _failpoint('publish_first' if i == 0 else 'publish_later')
+            _signal_marker('publish_first' if i == 0 else 'publish_later', i)
             target = out_dir / target_rel
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(str(staged), str(target))
             published.append(target_rel)
-            last_published = target_rel
+            manifest['published'].append(target_rel)
+            manifest['published_hashes'][target_rel] = _sha256_file(target)
 
-    except Exception as exc:
-        # --- rollback: restore pre-existing files moved to backup ----------
-        rollback_errors = []
-        if backed_up:
-            for _, target_rel in staged_paths:
-                backup = staging / '.backups' / target_rel
-                target = out_dir / target_rel
-                if backup.exists():
-                    try:
-                        _failpoint('rollback')
-                        if target.exists():
-                            target.unlink()
-                        shutil.move(str(backup), str(target))
-                    except Exception as rb_exc:
-                        rollback_errors.append((target_rel, rb_exc))
+        # --- success path: verify, commit, cleanup ---------------------------
+        manifest['stage'] = STG_COMMITTED
+        atomic_write_json(staging / MANIFEST_NAME, manifest, indent=2, ensure_ascii=False)
+        _signal_marker('committed')
+        _signal_marker('cleanup')
 
-        # --- failure path: best-effort cleanup of staging -------------------
-        if staging.exists():
+        cleanup_err = None
+        try:
+            _failpoint('cleanup')
             ok, err = _cleanup_staging(staging)
             if not ok:
-                ok_err = err
-        else:
-            ok = True
-            ok_err = None
+                cleanup_err = err
+        except Exception as exc:
+            cleanup_err = str(exc)
+        if cleanup_err:
+            print(f'WARNING: publication succeeded but staging cleanup failed: {cleanup_err}', file=sys.stderr)
+            print(f'  LEFT BEHIND: {staging}', file=sys.stderr)
+            print(f'  BACKUPS INSIDE: {len(manifest.get("backed_up", {}))} pre-existing file(s) — verify the published artifacts, then clean up manually or use --restore-backups.', file=sys.stderr)
+            print('  Publication IS complete — the artifacts are in place.', file=sys.stderr)
+            manifest['cleanup_error'] = cleanup_err
+            _write_manifest()
+        return published
 
+    except Exception as exc:
+        # --- failure path: restore pre-existing files, retain evidence -------
+        manifest['error'] = str(exc)
+        manifest['stage'] = STG_ROLLING_BACK
+        _write_manifest(STG_ROLLING_BACK)
+        rollback_errors = []
+        restore_idx = 0
+
+        for rel, info in list(manifest['backed_up'].items()):
+            restore_idx += 1
+            backup = staging / '.backups' / rel
+            target = out_dir / rel
+            try:
+                _failpoint('rollback', restore_idx - 1)
+                if backup.exists():
+                    # Verify backup integrity BEFORE destroying it (atomic
+                    # replace consumes the backup — never move it before it is
+                    # proven to match its recorded hash).
+                    backup_hash = _sha256_file(backup)
+                    if backup_hash != info.get('hash'):
+                        raise ValueError(f'backup corrupt (hash mismatch: {backup_hash[:12]} != {info.get("hash", "")[:12]})')
+                    # Atomic replace — no pre-existing unlink.  If the
+                    # replacement fails, the backup remains on disk.
+                    os.replace(str(backup), str(target))
+                # Verify restored content against the recorded original hash
+                actual = _sha256_file(target) if target.exists() else None
+                if target.exists() and actual == info.get('hash'):
+                    manifest['restored'].append(rel)
+                    manifest['unresolved'] = [r for r in manifest['unresolved'] if r != rel]
+                else:
+                    manifest['unresolved'].append(rel)
+                    rollback_errors.append((rel, 'hash mismatch after restore'))
+            except Exception as rb_exc:
+                manifest['unresolved'].append(rel)
+                rollback_errors.append((rel, str(rb_exc)))
+            # Persist progress after each restore attempt — never hide it
+            _write_manifest()
+            # Deterministic post-restore interruption hook.
+            _signal_marker('rollback_after', restore_idx - 1)
+
+        if not manifest['unresolved']:
+            # Rollback verified — staging can be deleted safely
+            manifest['rollback'] = 'success'
+            manifest['stage'] = STG_RECOVERED
+            _write_manifest()
+            cleanup_err = None
+            try:
+                _failpoint('cleanup')
+                ok, err = _cleanup_staging(staging)
+                if not ok:
+                    cleanup_err = err
+            except Exception as exc2:
+                cleanup_err = str(exc2)
+        else:
+            # Incomplete recovery — NEVER delete the staging directory.
+            manifest['rollback'] = 'partial' if manifest['restored'] else 'failed'
+            manifest['stage'] = STG_RECOVERY_REQUIRED
+            _write_manifest()
+            cleanup_err = 'unresolved backups — staging retained for recovery'
+            ok = False
+
+        # --- report: original error FIRST, then rollback results, then cleanup ---
         print(f"ERROR: extraction failed — publication aborted: {exc}", file=sys.stderr)
         if published:
             print(f"  published before failure (rolled back if backed up): {published}", file=sys.stderr)
         if rollback_errors:
+            print('  ROLLBACK INCOMPLETE — pre-existing files NOT restored:', file=sys.stderr)
             for rel, rb_exc in rollback_errors:
                 print(f"  ROLLBACK FAILED for {rel}: {rb_exc}", file=sys.stderr)
-            print('  Pre-existing files may NOT be restored. Manual recovery required — see', file=sys.stderr)
-            print('  research/scripts/EXTRACTOR_USAGE.md ("Manual recovery").', file=sys.stderr)
-        if not ok:
+            print('  Manual recovery required — inspect staging and use --restore-backups.', file=sys.stderr)
+        if cleanup_err:
             print(f"  STAGING LEFT BEHIND: {staging} — manual recovery required; see research/scripts/EXTRACTOR_USAGE.md.", file=sys.stderr)
-            print(f"  (cleanup error: {ok_err})", file=sys.stderr)
+            print(f"  ({cleanup_err})", file=sys.stderr)
         print('  Nothing outside the destination directory was deleted.', file=sys.stderr)
         raise SystemExit(2)
 
-    # --- success path: best-effort cleanup of staging (non-fatal) -------------
-    # Failure here must NOT trigger a rollback — the publication already
-    # succeeded.  Report loudly and keep the leftover.
-    cleanup_err = None
-    try:
-        _failpoint('cleanup')
-        ok, err = _cleanup_staging(staging)
-        if not ok:
-            cleanup_err = err
-    except Exception as exc:
-        cleanup_err = str(exc)
-    if cleanup_err:
-        print(f'WARNING: publication succeeded but staging cleanup failed: {cleanup_err}', file=sys.stderr)
-        print(f'  LEFT BEHIND: {staging}', file=sys.stderr)
-        print('  Staging contains staged artifacts only (never backups). Remove manually or run '
-              'with --recover-stale-staging.', file=sys.stderr)
-    return published
 
+
+
+def _recover_backups(out_dir, dry_run=False):
+    """Recover pre-existing originals preserved in staging backups.
+
+    For every leftover staging directory this function does one of:
+      - restore every recorded backup (hash-verified before and after),
+        then clean the staging directory; or
+      - verify a committed publication's published artifacts against the
+        recorded hashes, then clean the staging directory; or
+      - verify a verified-recovery leftover's restored targets, then clean; or
+      - report the state as unresolved (corrupt/missing backup, missing
+        manifest, version mismatch) and KEEP the staging directory.
+
+    Never deletes unverified or ambiguous evidence.  Never publishes anything.
+
+    Returns (cleaned, manual, plan):
+      cleaned — list of staging dir names fully verified + removed
+      manual  — list of (name, reason) that must not be cleaned
+      plan    — list of human-readable lines (dry-run mode)
+    """
+    cleaned = []
+    manual = []
+    plan = []
+
+    for leftover in _staging_leftover_report(out_dir):
+        d = leftover['dir']
+        name = d.name
+        cls = leftover['classification']
+        manifest = _read_manifest(d)
+        if manifest is None:
+            manual.append((name, 'no manifest or unreadable manifest — cannot verify recovery'))
+            continue
+        version = manifest.get('version')
+        if version != MANIFEST_VERSION:
+            manual.append((name,
+                           f'manifest version {version!r} — backups cannot be verified '
+                           '(missing recorded original hashes); manual recovery required'))
+            continue
+
+        backed_up = manifest.get('backed_up') or {}
+        published_hashes = manifest.get('published_hashes') or {}
+
+        # State 1: committed publication whose cleanup failed/was interrupted.
+        # Staged files are already in place; .backups holds originals that are
+        # no longer needed.  Verify the published artifacts hash-match the
+        # recorded commit hashes, then clean.
+        if cls == 'committed_cleanup_pending':
+            targets_ok = bool(published_hashes)
+            for rel, h in published_hashes.items():
+                target = out_dir / rel
+                if not target.exists() or _sha256_file(target) != h:
+                    targets_ok = False
+                    break
+            if targets_ok:
+                if dry_run:
+                    plan.append(f'{name}: would clean (published files verified — {len(published_hashes)} file(s))')
+                    continue
+                try:
+                    shutil.rmtree(d)
+                    cleaned.append(name)
+                except OSError as exc:
+                    manual.append((name, f'cleanup failed: {exc}'))
+                continue
+            manual.append((name, 'committed staging retained but published files fail hash verification — manual recovery required'))
+            continue
+
+        # State 2: verified-recovery leftover (rollback already completed and
+        # verified; staging retained only because cleanup failed/was interrupted).
+        if cls == 'verified_recovered_cleanup_pending':
+            targets_ok = True
+            for rel, info in backed_up.items():
+                target = out_dir / rel
+                if not target.exists() or _sha256_file(target) != info.get('hash'):
+                    targets_ok = False
+                    break
+            if targets_ok:
+                if dry_run:
+                    plan.append(f'{name}: would clean (verified recovery — no unresolved backups)')
+                    continue
+                try:
+                    shutil.rmtree(d)
+                    cleaned.append(name)
+                except OSError as exc:
+                    manual.append((name, f'cleanup failed: {exc}'))
+                continue
+            manual.append((name, 'verified-recovery staging retained but targets fail hash verification — manual recovery required'))
+            continue
+
+        # State 3: recovery-required / mid-transaction — restore every recorded backup.
+        if not backed_up:
+            manual.append((name, 'no backups recorded — nothing to restore (may be safe to clean manually)'))
+            continue
+        unresolved = []
+        for rel, info in backed_up.items():
+            backup = d / '.backups' / rel
+            target = out_dir / rel
+            if backup.exists():
+                if _sha256_file(backup) != info.get('hash'):
+                    unresolved.append((rel, 'backup corrupt (hash mismatch)'))
+                    continue
+            else:
+                # Backup already restored (moved to target)?
+                if target.exists() and _sha256_file(target) == info.get('hash'):
+                    continue
+                unresolved.append((rel, 'backup missing and target not verified'))
+                continue
+            if dry_run:
+                continue
+            try:
+                os.replace(str(backup), str(target))
+                actual = _sha256_file(target) if target.exists() else None
+                if actual != info.get('hash'):
+                    unresolved.append((rel, 'hash mismatch after restore'))
+            except Exception as exc:
+                unresolved.append((rel, str(exc)))
+        if unresolved:
+            manual.append((name, 'unresolved files: ' + '; '.join(f'{rel} ({r})' for rel, r in unresolved)))
+            continue
+        if dry_run:
+            plan.append(f'{name}: would restore and clean ({len(backed_up)} backed-up file(s), hash-verified)')
+            continue
+        try:
+            shutil.rmtree(d)
+            cleaned.append(name)
+        except OSError as exc:
+            manual.append((name, f'cleanup failed: {exc}'))
+
+    return cleaned, manual, plan
 
 
 def main():
@@ -1001,7 +1388,9 @@ def main():
                     'structured JSON/CSV. Non-destructive by default.')
     parser.add_argument(
         'readme',
-        help='Path to the README.md to extract (explicit required argument)')
+        nargs='?',
+        default=None,
+        help='Path to the README.md to extract (required unless --restore-backups is passed)')
     parser.add_argument(
         '--out-dir',
         default='research',
@@ -1024,7 +1413,47 @@ def main():
              'previous interrupted runs. Active staging (live pid), staging with backups, '
              'and ambiguous staging are NEVER deleted; they are reported and manual recovery '
              'instructions are printed (exit 5).')
+    parser.add_argument(
+        '--restore-backups',
+        action='store_true',
+        help='Standalone recovery: restore pre-existing originals preserved in staging '
+             'backups left by an interrupted or failed publication. Verifies every backup '
+             '(SHA-256) before restoring it, restores originals atomically, and only then '
+             'cleans the staging directory. Never publishes anything. Corrupt, missing or '
+             'unverifiable staging is preserved and reported (exit 5).')
     args = parser.parse_args()
+
+    if args.restore_backups:
+        out_dir = Path(args.out_dir)
+        leftovers = _staging_leftover_report(out_dir)
+        if not leftovers:
+            print('[--restore-backups] no staging directories found — nothing to restore.')
+            return
+        print(f'[--restore-backups] {len(leftovers)} staging director(y|ies) found — recovering:')
+        for l in leftovers:
+            print(f'  {l["dir"].name}: {l["classification"]} — {l["reason"]} ({l["staged_files"]} file(s), has_backups={l["has_backups"]})')
+        if args.dry_run:
+            print('[--restore-backups] dry-run — nothing will be modified. Re-run without --dry-run to restore.')
+            return
+        with _publish_lock(out_dir):
+            cleaned, manual, plan = _recover_backups(out_dir)
+        for name in cleaned:
+            print(f'[--restore-backups] verified + cleaned staging: {name}')
+        if manual:
+            print(f'[--restore-backups] MANUAL RECOVERY REQUIRED ({len(manual)} staging director(y|ies)):', file=sys.stderr)
+            for name, reason in manual:
+                print(f'  {name}: {reason}', file=sys.stderr)
+            print('  Backups and evidence are preserved in the staging directory(ies) above.', file=sys.stderr)
+            print('  Re-run with --restore-backups after records are repaired; never delete', file=sys.stderr)
+            print('  staging manually unless you have verified every file is either restored', file=sys.stderr)
+            print('  or no longer needed. Documentation: research/scripts/EXTRACTOR_USAGE.md', file=sys.stderr)
+            raise SystemExit(5)
+        if not cleaned:
+            print('[--restore-backups] nothing cleaned — nothing left to restore.')
+        return
+
+    if not args.readme:
+        parser.error('a README.md path is required unless --restore-backups is passed')
 
     readme_path = Path(args.readme)
     out_dir = Path(args.out_dir)
