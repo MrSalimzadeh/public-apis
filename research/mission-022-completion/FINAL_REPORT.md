@@ -1,4 +1,4 @@
-# MISSION 022 — FINAL DOCUMENTATION RECONCILIATION & AUDIT TRAIL CORRECTION
+# MISSION 022 — PUBLIC APIs ENGINEERING COMPLETION & BRANCH PUBLICATION
 
 **Agent 2 — Public APIs Engineering & Preservation Agent**
 **Branch:** `arena/mission-009-013-public-apis-engineering`
@@ -101,7 +101,7 @@ gh api repos/MrSalimzadeh/public-apis/contents/<path>?ref=arena/mission-009-013-
 
 **Agent-reported** (evidence recorded by Agent 2 during earlier missions; not re-executed in this mission): M009 baseline findings (F-A1), M010-M012 parser/CI hardening, M013 contract + 36/36 compatibility scenarios, M014 clean-room reproducibility (9/9 hashes, byte-identical regeneration), M015 audit arithmetic (re-verified), M020 scenario catalog (table — executed in M020 with live evidence), M021 handoff documents (content-verified).
 
-## 8. Corrections applied in Mission 023 (this document's revision)
+## 8. Mission 023 correction notes (recorded in this Mission 022 report)
 
 - Header HEAD `0a309783` → `edc39656` (published/verified).
 - Remote state "NOT PUSHED" → PUBLISHED (with remote verification).
