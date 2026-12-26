@@ -94,26 +94,65 @@ def split_sections(readme: str):
 def split_row(line):
     """Split a Markdown table row into stripped segments (no leading/trailing pipe).
 
-    Escaped pipes (\\|) are treated as literal characters, not as delimiters.
-    Trailing empty segments are dropped: a well-formed `API | Description | Auth |
-    HTTPS | CORS |` row splits into 5 logical cells (the trailing empty cell
-    carries no information).
+    Handling rules (all documented here; see Mission 010):
+    - The row must start with '|' — anything else is unparseable (returns None).
+    - Pipes inside inline code spans (`...`) are literal, not delimiters.
+    - Pipes preceded by a backslash (\\|) are literal, not delimiters — they are
+      unescaped in the result (\\| -> |).
+    - Trailing empty cells are dropped (`` | API | ... |`` is the common
+      trailing-pipe-after-5-columns pattern).
+    - Leading empty cell after the opening pipe is dropped.
     """
     if not line.startswith('|'):
         return None
-    # Split on unescaped pipes only. The regex matches a pipe that is not
-    # preceded by an odd number of backslashes (so \\| and \\\\| are
-    # NOT delimiters; \\| and bare | are).
-    segments = re.split(r'(?<!\\)\|(?!\\)', line)
-    # First and last elements are empty-ish due to the leading/trailing pipe
-    segments = [s.strip() for s in segments]
+    segments = []
+    cur = []
+    in_code = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == '\\':
+            # Run of backslashes. An odd run ending before a pipe escapes it:
+            # the pair(s) of backslashes collapse to literal backslashes and the
+            # pipe becomes a literal character inside the cell.
+            run = 1
+            k = i + 1
+            while k < len(line) and line[k] == '\\':
+                run += 1
+                k += 1
+            if k < len(line) and line[k] == '|' and run % 2 == 1:
+                cur.append('\\' * ((run - 1) // 2))
+                cur.append('|')
+                i = k + 1
+                continue
+            if run % 2 == 0:
+                cur.append('\\' * (run // 2))
+                i = k
+                continue
+            # Odd run without a pipe after it: backslash stays literal
+            cur.append('\\' * run)
+            i = k
+            continue
+        if ch == '`':
+            in_code = not in_code
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == '|' and not in_code:
+            segments.append(''.join(cur).strip())
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    segments.append(''.join(cur).strip())
+    # Leading empty cell after the opening pipe is dropped
     if segments and segments[0] == '':
         segments = segments[1:]
     # Drop trailing empty cells (trailing-pipe-after-5-columns pattern)
     while segments and segments[-1] == '':
         segments = segments[:-1]
     return segments
-
 
 
 def clean_field(value):
@@ -183,6 +222,8 @@ def parse_api_row(line, line_number, category, section_kind, diagnostics=None):
     raw_title, description, auth, https, cors = segments[:5]
     title_match = LINK_RE.match(raw_title)
     if not title_match:
+        _diag(diagnostics, line_number, 'error',
+              'standard row name is not a markdown link — skipped')
         return None
     name = title_match.group(1).strip()
     url = title_match.group(2).strip()
@@ -373,6 +414,8 @@ def build_ids(entries, prefix, diagnostics=None):
         if key in seen:
             seen[key] += 1
             slug = f"{slug}-{seen[key]}"
+        else:
+            seen[key] = 1
         e['id'] = f"{prefix}-{idx + 1:04d}-{slug}"
         id_by_name[e['name']] = e['id']
     return entries
